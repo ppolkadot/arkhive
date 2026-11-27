@@ -1,0 +1,132 @@
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lang {
+    En,
+    Pt,
+}
+
+impl Lang {
+    pub fn from_locale(locale: Option<&str>) -> Self {
+        if locale.is_some_and(|locale| locale.to_ascii_lowercase().starts_with("pt")) {
+            Self::Pt
+        } else {
+            Self::En
+        }
+    }
+}
+
+macro_rules! translations {
+    ($($key:ident => $en:literal, $pt:literal;)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Key { $($key,)* }
+
+        impl Key {
+            pub const ALL: &[Self] = &[$(Self::$key,)*];
+        }
+
+        pub fn t(lang: Lang, key: Key) -> &'static str {
+            match (lang, key) {
+                $((Lang::En, Key::$key) => $en, (Lang::Pt, Key::$key) => $pt,)*
+            }
+        }
+    };
+}
+
+translations! {
+    AppName => "Arkhive", "Arkhive";
+    ServerUrl => "Server URL", "URL do servidor";
+    Username => "Username", "Nome de usuário";
+    Password => "Password", "Senha";
+    SignIn => "Sign in", "Entrar";
+    ContinueAsGuest => "Continue as guest", "Continuar como visitante";
+    SignOut => "Sign out", "Sair";
+    English => "EN", "EN";
+    Portuguese => "PT", "PT";
+    Search => "Search documents…", "Buscar documentos…";
+    SearchShortcut => "Ctrl+K", "Ctrl+K";
+    Recent => "Recent documents", "Documentos recentes";
+    Results => "Search results", "Resultados da busca";
+    NoDocuments => "No documents available.", "Nenhum documento disponível.";
+    NoResults => "No documents match your search.", "Nenhum documento corresponde à busca.";
+    SelectDocument => "Select a document to read.", "Selecione um documento para ler.";
+    Loading => "Loading…", "Carregando…";
+    Retry => "Retry", "Tentar novamente";
+    Guest => "Guest", "Visitante";
+    Staff => "Staff", "Equipe";
+    Internal => "Internal", "Interno";
+    Public => "Public", "Público";
+    Updated => "Updated", "Atualizado";
+    Verified => "TLS 1.3 verified", "TLS 1.3 verificado";
+    Unconnected => "Not connected", "Sem conexão";
+    Connecting => "Connecting…", "Conectando…";
+    Online => "Online", "Conectado";
+    Offline => "Offline", "Desconectado";
+    InvalidCredentials => "Incorrect username or password.", "Nome de usuário ou senha incorretos.";
+    Unauthorized => "You are not authorized to perform this action.", "Você não tem autorização para realizar esta ação.";
+    SessionExpired => "Your session expired. Sign in again.", "Sua sessão expirou. Entre novamente.";
+    NotFound => "Document not found.", "Documento não encontrado.";
+    BadRequest => "The server rejected the request.", "O servidor rejeitou a solicitação.";
+    RateLimited => "Too many requests. Try again in a moment.", "Muitas solicitações. Tente novamente em instantes.";
+    ServerError => "The server could not complete the request.", "O servidor não conseguiu concluir a solicitação.";
+    InvalidUrl => "Enter a server URL such as https://localhost:8443.", "Informe uma URL de servidor como https://localhost:8443.";
+    HttpsRequired => "The server URL must use HTTPS.", "A URL do servidor deve usar HTTPS.";
+    CaMissing => "CA certificate file not found.", "Arquivo do certificado da CA não encontrado.";
+    CaInvalid => "The CA certificate file is unreadable or invalid.", "O arquivo do certificado da CA está ilegível ou é inválido.";
+    ConfigRead => "Could not read the client configuration.", "Não foi possível ler a configuração do cliente.";
+    ConfigInvalid => "The client configuration is invalid.", "A configuração do cliente é inválida.";
+    TlsError => "Could not verify the server certificate or establish TLS 1.3.", "Não foi possível verificar o certificado do servidor ou estabelecer TLS 1.3.";
+    ConnectionRefused => "The server refused the connection.", "O servidor recusou a conexão.";
+    ConnectionFailed => "Could not connect to the server.", "Não foi possível conectar ao servidor.";
+    Timeout => "The server took too long to respond.", "O servidor demorou demais para responder.";
+    InvalidResponse => "The server returned an unexpected response.", "O servidor retornou uma resposta inesperada.";
+    WorkerUnavailable => "Networking is unavailable. Restart Arkhive.", "A conexão de rede está indisponível. Reinicie o Arkhive.";
+}
+
+pub fn date(lang: Lang, date: NaiveDate) -> String {
+    match lang {
+        Lang::En => date.format("%b %-d, %Y").to_string(),
+        Lang::Pt => {
+            let months = [
+                "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+            ];
+            format!(
+                "{} {} {}",
+                date.day(),
+                months[date.month0() as usize],
+                date.year()
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::i18n::{Key, Lang, date, t};
+    use chrono::NaiveDate;
+
+    #[test]
+    fn translations_cover_every_key() {
+        for key in Key::ALL {
+            for lang in [Lang::En, Lang::Pt] {
+                assert!(!t(lang, *key).trim().is_empty(), "{lang:?} {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn portuguese_locale_variants_select_portuguese() {
+        assert_eq!(Lang::from_locale(Some("pt-BR")), Lang::Pt);
+        assert_eq!(Lang::from_locale(Some("pt_PT")), Lang::Pt);
+        assert_eq!(Lang::from_locale(Some("en-US")), Lang::En);
+        assert_eq!(Lang::from_locale(None), Lang::En);
+    }
+
+    #[test]
+    fn formats_english_and_portuguese_dates() {
+        let updated = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
+        assert_eq!(date(Lang::En, updated), "Sep 14, 2026");
+        assert_eq!(date(Lang::Pt, updated), "14 set 2026");
+    }
+}
