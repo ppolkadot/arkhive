@@ -1,0 +1,45 @@
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# Secrets
+.env
+.env.*
+!.env.example
+certs/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.der
+credentials*
+secrets*
+*.secret
+users.local.json
+test-users*.txt
+config.json
+!config.example.json
+
+# Docs
+*.md
+!README.md
+!data/documents/*.md
+docs/
+plans/
+prompts/
+notes/
+*.prompt
+*.plan
+*.txt
+
+# Installer
+installer/Output/
+dist/
+
+# Editor
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
