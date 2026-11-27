@@ -44,7 +44,7 @@ pub fn show(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
-                            ui.set_max_width(760.0);
+                            ui.set_max_width(ui.available_width().min(760.0));
                             header(ui, lang, document);
                             ui.add_space(12.0);
                             ui.separator();
