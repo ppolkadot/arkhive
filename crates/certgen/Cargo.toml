@@ -1,0 +1,17 @@
+[package]
+name = "certgen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "arkhive-certgen"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+rcgen.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true

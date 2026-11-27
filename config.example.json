@@ -1,0 +1,16 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8443,
+    "cert_path": "certs/server.pem",
+    "key_path": "certs/server.key",
+    "documents_dir": "data/documents",
+    "users_path": "data/users.json",
+    "token_ttl_minutes": 60,
+    "login_attempts_per_minute": 10
+  },
+  "client": {
+    "server_url": "https://localhost:8443",
+    "ca_path": "certs/ca.pem"
+  }
+}
