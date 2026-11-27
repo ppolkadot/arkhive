@@ -1,0 +1,8 @@
+[
+  {
+    "username": "demo",
+    "display_name": "Demo User",
+    "role": "staff",
+    "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$e6rE8DmPzgQPcyW7lqyQ2Q$WSi9m4kdTCqnQPwaNmdz/b4b2zJmb4OiIpmC15d5kvw"
+  }
+]
