@@ -1,11 +1,13 @@
 use std::error::Error;
 use std::fs;
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use certgen::{CaPem, ServerPem, generate_ca, issue_server_cert};
 use clap::Parser;
+use ring::rand::{SecureRandom, SystemRandom};
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "arkhive-certgen", version, about)]
@@ -15,6 +17,9 @@ struct Cli {
 
     #[arg(long = "host", value_name = "NAME_OR_IP")]
     hosts: Vec<String>,
+
+    #[arg(long, value_name = "PATH")]
+    env_file: Option<PathBuf>,
 
     #[arg(long)]
     force: bool,
@@ -67,7 +72,46 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     write_file(&paths.server_key, &server.key, true)?;
 
     report(reused, &paths, &server);
+    if let Some(path) = cli.env_file {
+        let created = create_env_file(&path).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        if created {
+            println!("Created {}", path.display());
+        } else {
+            println!("Kept existing {}", path.display());
+        }
+    }
     Ok(())
+}
+
+fn create_env_file(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut secret = Zeroizing::new([0u8; 32]);
+    SystemRandom::new()
+        .fill(secret.as_mut())
+        .map_err(|_| io::Error::other("could not generate a token secret"))?;
+    let mut encoded = Zeroizing::new([0u8; 64]);
+    hex::encode_to_slice(secret.as_ref(), encoded.as_mut()).map_err(io::Error::other)?;
+
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(b"ARKHIVE_TOKEN_SECRET=")?;
+    file.write_all(encoded.as_ref())?;
+    file.write_all(b"\n")?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
+    }
 }
 
 fn load_ca(cert_path: &Path, key_path: &Path) -> Result<Option<CaPem>, Box<dyn Error>> {
