@@ -1,0 +1,424 @@
+use shared::{Role, SearchHit, SearchResponse};
+use strsim::normalized_damerau_levenshtein;
+
+use crate::index::{Index, IndexedDoc, normalize, normalize_with_offsets, tokenize};
+
+const TITLE_EXACT: f64 = 3.0;
+const TITLE_PREFIX: f64 = 2.0;
+const TITLE_FUZZY: f64 = 1.5;
+const TAG: f64 = 2.0;
+const DEPARTMENT: f64 = 1.5;
+const BODY: f64 = 1.0;
+
+const FUZZY_MIN_LEN: usize = 4;
+const FUZZY_THRESHOLD: f64 = 0.8;
+
+const SNIPPET_LEN: usize = 160;
+const SNIPPET_LEAD: usize = 40;
+const ELLIPSIS: char = '\u{2026}';
+
+pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchResponse {
+    let query = query.trim();
+    let tokens = query_tokens(query);
+
+    let mut matches: Vec<(f64, &IndexedDoc)> = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        index
+            .visible(role)
+            .filter_map(|doc| score(doc, &tokens).map(|value| (value, doc)))
+            .collect()
+    };
+    matches.sort_by(|(score_a, a), (score_b, b)| {
+        score_b
+            .total_cmp(score_a)
+            .then_with(|| b.document.meta.updated.cmp(&a.document.meta.updated))
+            .then_with(|| a.document.meta.id.cmp(&b.document.meta.id))
+    });
+
+    let total = matches.len();
+    let hits = matches
+        .into_iter()
+        .take(limit)
+        .map(|(value, doc)| SearchHit {
+            meta: doc.document.meta.clone(),
+            score: value as f32,
+            snippet: snippet(&doc.document.body, &tokens),
+        })
+        .collect();
+
+    SearchResponse {
+        query: query.to_owned(),
+        total,
+        hits,
+    }
+}
+
+pub fn query_tokens(query: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in tokenize(&normalize(query)) {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn score(doc: &IndexedDoc, tokens: &[String]) -> Option<f64> {
+    let mut total = 0.0;
+    for token in tokens {
+        let mut token_score = title_score(&doc.title_words, token);
+        if doc.tag_words.contains(token) {
+            token_score += TAG;
+        }
+        if doc.department_words.contains(token) {
+            token_score += DEPARTMENT;
+        }
+        if let Some(&frequency) = doc.body_terms.get(token) {
+            token_score += BODY * f64::from(frequency).ln_1p();
+        }
+        if token_score == 0.0 {
+            return None;
+        }
+        total += token_score;
+    }
+    Some(total)
+}
+
+fn title_score(words: &[String], token: &str) -> f64 {
+    let fuzzy_allowed = token.chars().count() >= FUZZY_MIN_LEN;
+    let mut best: f64 = 0.0;
+    for word in words {
+        if word == token {
+            return TITLE_EXACT;
+        }
+        if word.starts_with(token) {
+            best = best.max(TITLE_PREFIX);
+        } else if fuzzy_allowed && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD {
+            best = best.max(TITLE_FUZZY);
+        }
+    }
+    best
+}
+
+pub fn snippet(body: &str, tokens: &[String]) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let total = chars.len();
+    let (normalized, offsets) = normalize_with_offsets(body);
+
+    let anchor = first_match(&normalized, tokens).map(|(start, end)| {
+        let start_index = normalized[..start].chars().count();
+        let end_index = start_index + normalized[start..end].chars().count();
+        let start_byte = offsets[start_index];
+        let end_byte = offsets.get(end_index).copied().unwrap_or(body.len());
+        (
+            body[..start_byte].chars().count(),
+            body[..end_byte].chars().count(),
+        )
+    });
+
+    let (anchor_start, anchor_end) = anchor.unwrap_or_default();
+    let match_len = anchor_end - anchor_start;
+    let lead = SNIPPET_LEAD.min(SNIPPET_LEN.saturating_sub(match_len));
+    let mut start = anchor_start.saturating_sub(lead);
+    let mut end = (start + SNIPPET_LEN).min(total);
+    start = end.saturating_sub(SNIPPET_LEN);
+    if start > 0
+        && !chars[start - 1].is_whitespace()
+        && let Some(gap) = chars[start..anchor_start]
+            .iter()
+            .position(|ch| ch.is_whitespace())
+    {
+        start += gap + 1;
+    }
+    let match_end = anchor_end.min(end);
+    if end < total
+        && !chars[end].is_whitespace()
+        && let Some(gap) = chars[match_end..end]
+            .iter()
+            .rposition(|ch| ch.is_whitespace())
+    {
+        end = match_end + gap;
+    }
+
+    let window: String = chars[start..end].iter().collect();
+    let mut text = clean(&window);
+    if start > 0 {
+        text.insert(0, ELLIPSIS);
+    }
+    if end < total {
+        text.push(ELLIPSIS);
+    }
+    text
+}
+
+fn first_match(normalized: &str, tokens: &[String]) -> Option<(usize, usize)> {
+    let mut word_start: Option<usize> = None;
+    let sentinel = (normalized.len(), ' ');
+    for (position, ch) in normalized.char_indices().chain(std::iter::once(sentinel)) {
+        if ch.is_alphanumeric() {
+            word_start.get_or_insert(position);
+        } else if let Some(start) = word_start.take() {
+            let word = &normalized[start..position];
+            if tokens.iter().any(|token| token == word) {
+                return Some((start, position));
+            }
+        }
+    }
+    None
+}
+
+fn clean(text: &str) -> String {
+    let replaced: String = text
+        .chars()
+        .filter_map(|ch| match ch {
+            '#' | '*' | '`' | '>' | '~' => None,
+            '|' => Some(' '),
+            other => Some(other),
+        })
+        .collect();
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+    use shared::{AccessLevel, Document, DocumentMeta};
+
+    use super::*;
+
+    fn doc(
+        id: &str,
+        title: &str,
+        tags: &[&str],
+        access: AccessLevel,
+        updated: (i32, u32, u32),
+        body: &str,
+    ) -> Document {
+        Document {
+            meta: DocumentMeta {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                department: "Operations".to_owned(),
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                access,
+                updated: NaiveDate::from_ymd_opt(updated.0, updated.1, updated.2).unwrap(),
+            },
+            body: body.to_owned(),
+        }
+    }
+
+    fn index_of(docs: Vec<Document>) -> Index {
+        Index::from_documents(docs).unwrap()
+    }
+
+    fn ids(response: &SearchResponse) -> Vec<&str> {
+        response
+            .hits
+            .iter()
+            .map(|hit| hit.meta.id.as_str())
+            .collect()
+    }
+
+    fn public(id: &str, title: &str, body: &str) -> Document {
+        doc(id, title, &[], AccessLevel::Public, (2026, 1, 1), body)
+    }
+
+    #[test]
+    fn query_tokens_are_folded_and_deduplicated() {
+        assert_eq!(
+            query_tokens("  Política,  politica FÉRIAS "),
+            ["politica", "ferias"]
+        );
+        assert!(query_tokens("?!").is_empty());
+    }
+
+    #[test]
+    fn accent_folding_matches_both_ways() {
+        let index = index_of(vec![public("ferias", "Política de Férias", "texto")]);
+        for query in ["politica ferias", "POLÍTICA FÉRIAS", "política férias"] {
+            assert_eq!(search(&index, Role::Staff, query, 10).total, 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn title_exact_beats_prefix_beats_fuzzy_beats_body() {
+        let index = index_of(vec![
+            public("body", "Unrelated", "contains password once"),
+            public("fuzzy", "Pasword Rules", ""),
+            public("prefix", "Passwords Guide", ""),
+            public("exact", "Password Guide", ""),
+        ]);
+        let response = search(&index, Role::Staff, "password", 10);
+        assert_eq!(ids(&response), ["exact", "prefix", "fuzzy", "body"]);
+    }
+
+    #[test]
+    fn exact_scores_use_documented_weights() {
+        let index = index_of(vec![
+            doc(
+                "a",
+                "Alpha",
+                &["beta"],
+                AccessLevel::Public,
+                (2026, 1, 1),
+                "",
+            ),
+            public("c", "Gamma", "delta delta"),
+        ]);
+        let title = search(&index, Role::Staff, "alpha", 1);
+        assert!((title.hits[0].score - 3.0).abs() < 1e-6);
+        let tag = search(&index, Role::Staff, "beta", 1);
+        assert!((tag.hits[0].score - 2.0).abs() < 1e-6);
+        let department = search(&index, Role::Staff, "operations", 1);
+        assert!((department.hits[0].score - 1.5).abs() < 1e-6);
+        let body = search(&index, Role::Staff, "delta", 1);
+        assert!((body.hits[0].score - 3f32.ln()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fuzzy_matches_typos_in_long_tokens_only() {
+        let index = index_of(vec![public("pw", "Password Policy", "")]);
+        assert_eq!(search(&index, Role::Staff, "pasword", 10).total, 1);
+        assert_eq!(search(&index, Role::Staff, "pasword polcy", 10).total, 1);
+        assert_eq!(search(&index, Role::Staff, "zzzzword", 10).total, 0);
+        let short = index_of(vec![public("cat", "Cats", "")]);
+        assert_eq!(search(&short, Role::Staff, "cta", 10).total, 0);
+    }
+
+    #[test]
+    fn prefix_matches_title_words() {
+        let index = index_of(vec![public("pw", "Password Policy", "")]);
+        assert_eq!(search(&index, Role::Staff, "pass", 10).total, 1);
+        assert_eq!(search(&index, Role::Staff, "pol", 10).total, 1);
+        assert_eq!(search(&index, Role::Staff, "word", 10).total, 0);
+    }
+
+    #[test]
+    fn every_token_must_match() {
+        let index = index_of(vec![
+            public("a", "Remote Work", "laptop vpn"),
+            public("b", "Remote Access", "token"),
+        ]);
+        assert_eq!(ids(&search(&index, Role::Staff, "remote vpn", 10)), ["a"]);
+        assert_eq!(search(&index, Role::Staff, "remote zebra", 10).total, 0);
+        assert_eq!(search(&index, Role::Staff, "remote", 10).total, 2);
+    }
+
+    #[test]
+    fn blank_token_query_matches_nothing() {
+        let index = index_of(vec![public("a", "Alpha", "x")]);
+        let response = search(&index, Role::Staff, " -- ", 10);
+        assert_eq!(response.total, 0);
+        assert!(response.hits.is_empty());
+    }
+
+    #[test]
+    fn ties_sort_by_updated_then_id() {
+        let index = index_of(vec![
+            doc("b", "Holiday", &[], AccessLevel::Public, (2026, 1, 1), ""),
+            doc("a", "Holiday", &[], AccessLevel::Public, (2026, 1, 1), ""),
+            doc("c", "Holiday", &[], AccessLevel::Public, (2026, 6, 1), ""),
+            doc("d", "Holiday", &[], AccessLevel::Public, (2025, 1, 1), ""),
+        ]);
+        let response = search(&index, Role::Staff, "holiday", 10);
+        assert_eq!(ids(&response), ["c", "a", "b", "d"]);
+    }
+
+    #[test]
+    fn limit_cuts_hits_but_not_total() {
+        let docs = (0..5)
+            .map(|n| public(&format!("d{n}"), "Holiday", ""))
+            .collect();
+        let index = index_of(docs);
+        let response = search(&index, Role::Staff, "holiday", 2);
+        assert_eq!(response.total, 5);
+        assert_eq!(response.hits.len(), 2);
+    }
+
+    #[test]
+    fn guest_never_sees_internal_documents() {
+        let index = index_of(vec![
+            public("open", "Public Notes", "zephyr"),
+            doc(
+                "closed",
+                "Zephyr Plans",
+                &["zephyr"],
+                AccessLevel::Internal,
+                (2026, 1, 1),
+                "zephyr zephyr",
+            ),
+        ]);
+        let guest = search(&index, Role::Guest, "zephyr", 10);
+        assert_eq!(ids(&guest), ["open"]);
+        assert_eq!(guest.total, 1);
+        let staff = search(&index, Role::Staff, "zephyr", 10);
+        assert_eq!(staff.total, 2);
+        let guest_title = search(&index, Role::Guest, "plans", 10);
+        assert_eq!(guest_title.total, 0);
+    }
+
+    #[test]
+    fn snippet_centres_on_first_match() {
+        let body = format!("{} needle {}", "filler ".repeat(40), "tail ".repeat(40));
+        let text = snippet(&body, &["needle".to_owned()]);
+        assert!(text.contains("needle"));
+        assert!(text.starts_with(ELLIPSIS));
+        assert!(text.ends_with(ELLIPSIS));
+        assert!(text.chars().count() <= SNIPPET_LEN + 2);
+    }
+
+    #[test]
+    fn snippet_keeps_original_accents() {
+        let body = "Introdução geral. A política de férias aplica-se a todos os colaboradores.";
+        let text = snippet(body, &["ferias".to_owned()]);
+        assert!(text.contains("férias"));
+    }
+
+    #[test]
+    fn snippet_keeps_a_match_with_decomposed_accents() {
+        let word = "e\u{301}".repeat(65);
+        let body = format!("{} {word} {}", "lead ".repeat(20), "tail ".repeat(20));
+        let text = snippet(&body, &["e".repeat(65)]);
+        assert!(text.contains(&word));
+        assert!(text.chars().count() <= SNIPPET_LEN + 2);
+    }
+
+    #[test]
+    fn snippet_without_body_match_is_body_start() {
+        let body = "word ".repeat(100);
+        let text = snippet(&body, &["absent".to_owned()]);
+        assert!(text.starts_with("word word"));
+        assert!(text.ends_with(ELLIPSIS));
+        assert!(text.chars().count() <= SNIPPET_LEN + 1);
+    }
+
+    #[test]
+    fn short_body_is_returned_whole() {
+        assert_eq!(snippet("short body", &["body".to_owned()]), "short body");
+        assert_eq!(snippet("", &["x".to_owned()]), "");
+    }
+
+    #[test]
+    fn snippet_strips_markdown_and_collapses_whitespace() {
+        let body = "# Title\n\n**Bold**   and `code`\n\n> quote | cell";
+        let text = snippet(body, &["bold".to_owned()]);
+        assert_eq!(text, "Title Bold and code quote cell");
+    }
+
+    #[test]
+    fn snippet_is_safe_on_multibyte_text() {
+        let body = "日本語のテキスト ".repeat(60) + "終わり needle 終わり";
+        let text = snippet(&body, &["needle".to_owned()]);
+        assert!(text.contains("needle"));
+        assert!(text.chars().count() <= SNIPPET_LEN + 2);
+    }
+
+    #[test]
+    fn search_hit_snippet_is_populated() {
+        let index = index_of(vec![public("a", "Alpha", "the quick brown fox")]);
+        let response = search(&index, Role::Staff, "fox", 5);
+        assert_eq!(response.hits[0].snippet, "the quick brown fox");
+        assert_eq!(response.query, "fox");
+    }
+}

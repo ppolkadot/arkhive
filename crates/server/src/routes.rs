@@ -1,0 +1,161 @@
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, extract};
+use serde::Deserialize;
+use shared::api::{
+    DEFAULT_SEARCH_LIMIT, DOCUMENTS, GUEST, HEALTH, LOGIN, MAX_QUERY_LEN, MAX_SEARCH_LIMIT, ME,
+    SEARCH,
+};
+use shared::{
+    Document, DocumentMeta, HealthResponse, LoginRequest, LoginResponse, Role, SearchResponse,
+    SessionInfo,
+};
+
+use crate::AppState;
+use crate::auth::AuthUser;
+use crate::error::AppError;
+use crate::search::search;
+use crate::users::GUEST_DISPLAY_NAME;
+use crate::users::GUEST_USERNAME;
+
+#[derive(FromRequest)]
+#[from_request(via(extract::Json), rejection(AppError))]
+struct ApiJson<T>(T);
+
+#[derive(FromRequestParts)]
+#[from_request(via(extract::Query), rejection(AppError))]
+struct ApiQuery<T>(T);
+
+#[derive(FromRequestParts)]
+#[from_request(via(extract::Path), rejection(AppError))]
+struct ApiPath<T>(T);
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+pub fn router(state: &AppState) -> Router<AppState> {
+    let limited = Router::new()
+        .route(LOGIN, post(login))
+        .route(GUEST, post(guest))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_auth_attempts,
+        ));
+
+    Router::new()
+        .route(HEALTH, get(health))
+        .route(ME, get(me))
+        .route(DOCUMENTS, get(list_documents))
+        .route(&format!("{DOCUMENTS}/{{id}}"), get(get_document))
+        .route(SEARCH, get(search_documents))
+        .merge(limited)
+}
+
+pub async fn not_found() -> AppError {
+    AppError::NotFound
+}
+
+async fn limit_auth_attempts(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let address = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .ok_or_else(|| AppError::internal("client address unavailable"))?;
+    if let Err(retry_after_secs) = state.limiter.check(address) {
+        tracing::warn!(%address, "auth rate limit exceeded");
+        return Err(AppError::RateLimited { retry_after_secs });
+    }
+    Ok(next.run(request).await)
+}
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+async fn login(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<LoginRequest>,
+) -> Result<Json<LoginResponse>, AppError> {
+    let users = state.users.clone();
+    let user = tokio::task::spawn_blocking(move || {
+        users.authenticate(&request.username, &request.password)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("login task failed: {error}")))?
+    .ok_or(AppError::InvalidCredentials)?;
+
+    let issued = state.tokens.issue(&user.username, user.role)?;
+    Ok(Json(LoginResponse {
+        token: issued.token,
+        role: user.role,
+        display_name: user.display_name,
+        expires_at: issued.expires_at,
+    }))
+}
+
+async fn guest(State(state): State<AppState>) -> Result<Json<LoginResponse>, AppError> {
+    let issued = state.tokens.issue(GUEST_USERNAME, Role::Guest)?;
+    Ok(Json(LoginResponse {
+        token: issued.token,
+        role: Role::Guest,
+        display_name: GUEST_DISPLAY_NAME.to_owned(),
+        expires_at: issued.expires_at,
+    }))
+}
+
+async fn me(user: AuthUser) -> Json<SessionInfo> {
+    Json(user.session_info())
+}
+
+async fn list_documents(user: AuthUser, State(state): State<AppState>) -> Json<Vec<DocumentMeta>> {
+    Json(state.index.list(user.role))
+}
+
+async fn get_document(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Document>, AppError> {
+    state
+        .index
+        .get(user.role, &id)
+        .cloned()
+        .map(Json)
+        .ok_or(AppError::NotFound)
+}
+
+async fn search_documents(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(params): ApiQuery<SearchParams>,
+) -> Result<Json<SearchResponse>, AppError> {
+    let query = params.q.as_deref().unwrap_or_default().trim();
+    if query.is_empty() {
+        return Err(AppError::bad_request("Query must not be empty"));
+    }
+    if query.chars().count() > MAX_QUERY_LEN {
+        return Err(AppError::bad_request(format!(
+            "Query must be at most {MAX_QUERY_LEN} characters"
+        )));
+    }
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_LIMIT);
+    Ok(Json(search(&state.index, user.role, query, limit)))
+}

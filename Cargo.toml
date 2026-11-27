@@ -9,10 +9,36 @@ publish = false
 
 [workspace.dependencies]
 shared = { path = "crates/shared" }
+certgen = { path = "crates/certgen" }
+argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "macros", "query", "tokio"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
+base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["serde", "clock"] }
 clap = { version = "4.6.10", features = ["derive"] }
+dotenvy = "0.15.7"
+hex = "0.4.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "json", "query", "rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+strsim = "0.11.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
 time = "0.3.55"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["limit", "set-header", "timeout", "trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+unicode-normalization = "0.1.26"
+uuid = { version = "1.29.3", features = ["v4"] }
+zeroize = "1.9.2"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
