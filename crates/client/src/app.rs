@@ -1,0 +1,615 @@
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Context, Frame, Key as EguiKey, Modifiers, Ui};
+use egui_commonmark::CommonMarkCache;
+use serde::{Deserialize, Serialize};
+use shared::Document;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::config::{ClientConfig, ConfigError};
+use crate::i18n::{Key, Lang, t};
+use crate::net::{Api, Command, Event, NetError, ResultRow, User, Worker};
+use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
+use crate::theme;
+use crate::views::status::Connection;
+use crate::views::{Load, login, search, status, viewer};
+
+const PREFERENCES: &str = "preferences";
+const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+const PREVIEW_BATCH_SIZE: usize = 4;
+
+#[derive(Serialize, Deserialize)]
+struct Preferences {
+    server_url: String,
+    username: String,
+    lang: Lang,
+}
+
+struct Archive {
+    query: String,
+    selection: Selection,
+    reselect: Option<String>,
+    scroll_to: Option<usize>,
+    results: Load<Vec<ResultRow>>,
+    result_seq: Sequence,
+    debounce: Debounce,
+    previews_loading: bool,
+    document: Load<Document>,
+    document_id: Option<String>,
+    document_seq: Sequence,
+    markdown_cache: CommonMarkCache,
+}
+
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            selection: Selection::default(),
+            reselect: None,
+            scroll_to: None,
+            results: Load::Empty,
+            result_seq: Sequence::default(),
+            debounce: Debounce::default(),
+            previews_loading: false,
+            document: Load::Empty,
+            document_id: None,
+            document_seq: Sequence::default(),
+            markdown_cache: CommonMarkCache::default(),
+        }
+    }
+}
+
+pub struct App {
+    worker: Option<Worker>,
+    config_error: Option<ConfigError>,
+    ca_path: PathBuf,
+    preferences: Preferences,
+    server: String,
+    password: Zeroizing<String>,
+    login_error: Option<Key>,
+    login_pending: bool,
+    focus_login: bool,
+    focus_search: bool,
+    icon: Option<egui::TextureHandle>,
+    user: Option<User>,
+    connection: Connection,
+    verified: bool,
+    next_health: Option<Instant>,
+    archive: Archive,
+}
+
+pub fn run(config: Result<ClientConfig, ConfigError>) -> eframe::Result {
+    let lang = Lang::from_locale(sys_locale::get_locale().as_deref());
+    let icon = image::load_from_memory_with_format(theme::ICON, image::ImageFormat::Png)
+        .ok()
+        .map(|image| {
+            let rgba = image.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("Arkhive")
+        .with_inner_size([1100.0, 700.0])
+        .with_min_inner_size([760.0, 480.0]);
+    if let Some(icon) = &icon {
+        viewport = viewport.with_icon(icon.clone());
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        t(lang, Key::AppName),
+        options,
+        Box::new(move |context| Ok(Box::new(App::new(context, config, lang, icon)))),
+    )
+}
+
+impl App {
+    fn new(
+        context: &eframe::CreationContext<'_>,
+        config: Result<ClientConfig, ConfigError>,
+        lang: Lang,
+        icon: Option<egui::IconData>,
+    ) -> Self {
+        theme::apply(&context.egui_ctx);
+        let icon = icon.map(|icon| {
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            context
+                .egui_ctx
+                .load_texture("arkhive-mark", pixels, egui::TextureOptions::LINEAR)
+        });
+        let (config, config_error) = match config {
+            Ok(config) => (Some(config), None),
+            Err(error) => (None, Some(error)),
+        };
+        let ca_path = config
+            .as_ref()
+            .map_or_else(PathBuf::new, |config| config.ca_path.clone());
+        let defaults = Preferences {
+            server_url: String::new(),
+            username: String::new(),
+            lang,
+        };
+        let mut preferences: Preferences = context
+            .storage
+            .and_then(|storage| eframe::get_value(storage, PREFERENCES))
+            .unwrap_or(defaults);
+        let server = if Api::server_url(&preferences.server_url).is_ok() {
+            preferences.server_url.clone()
+        } else {
+            preferences.server_url.clear();
+            config
+                .as_ref()
+                .map_or_else(String::new, |config| config.server_url.clone())
+        };
+        let worker =
+            config.and_then(|_| Worker::start(ca_path.clone(), context.egui_ctx.clone()).ok());
+        let login_error =
+            (worker.is_none() && config_error.is_none()).then_some(Key::WorkerUnavailable);
+        Self {
+            worker,
+            config_error,
+            ca_path,
+            server,
+            preferences,
+            password: Zeroizing::new(String::new()),
+            login_error,
+            login_pending: false,
+            focus_login: true,
+            focus_search: false,
+            icon,
+            user: None,
+            connection: Connection::Offline,
+            verified: false,
+            next_health: None,
+            archive: Archive::default(),
+        }
+    }
+
+    fn send(&mut self, command: Command) -> bool {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.commands.send(command).is_ok())
+        {
+            true
+        } else {
+            self.worker = None;
+            self.end_session(Some(Key::WorkerUnavailable));
+            false
+        }
+    }
+
+    fn submit(&mut self, action: login::Submit, ctx: &Context) {
+        let server = self.server.trim().to_owned();
+        let command = match action {
+            login::Submit::Staff => Command::Login {
+                server,
+                username: self.preferences.username.trim().to_owned(),
+                password: Zeroizing::new(std::mem::take(&mut *self.password)),
+            },
+            login::Submit::Guest => {
+                self.password.zeroize();
+                Command::Guest { server }
+            }
+        };
+        login::clear_password_history(ctx);
+        self.login_error = None;
+        self.verified = false;
+        if self.send(command) {
+            self.connection = Connection::Connecting;
+            self.login_pending = true;
+        }
+    }
+
+    fn end_session(&mut self, error: Option<Key>) {
+        self.user = None;
+        self.password.zeroize();
+        self.connection = Connection::Offline;
+        self.verified = false;
+        self.next_health = None;
+        self.login_pending = false;
+        self.login_error = error;
+        self.focus_login = true;
+        self.archive = Archive::default();
+    }
+
+    fn receive(&mut self) {
+        while let Some(worker) = &self.worker {
+            match worker.events.try_recv() {
+                Ok(event) => self.handle_event(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.handle_event(Event::WorkerUnavailable),
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Login(result) if self.login_pending => {
+                self.login_pending = false;
+                match result {
+                    Ok(user) => {
+                        self.user = Some(user);
+                        self.focus_search = true;
+                        self.next_health = Some(Instant::now() + HEALTH_INTERVAL);
+                        self.observe::<()>(Ok(()));
+                        self.fetch_results();
+                    }
+                    Err(error) => {
+                        self.login_error = Some(error.key());
+                        self.connection = Connection::Offline;
+                        self.focus_login = true;
+                    }
+                }
+            }
+            Event::Results(seq, result)
+                if self.user.is_some() && self.archive.result_seq.accepts(seq) =>
+            {
+                self.observe(result.as_ref().map_err(|error| *error));
+                self.archive.results = match result {
+                    Ok(rows) => {
+                        if let Some(id) = self.archive.reselect.take()
+                            && let Some(index) = rows.iter().position(|row| row.meta.id == id)
+                        {
+                            self.archive.selection.select(index);
+                            self.archive.scroll_to = Some(index);
+                        }
+                        Load::Ready(rows)
+                    }
+                    Err(error) => Load::Failed(error),
+                };
+            }
+            Event::Previews(seq, result)
+                if self.user.is_some() && self.archive.result_seq.accepts(seq) =>
+            {
+                self.archive.previews_loading = false;
+                match result {
+                    Ok(previews) => {
+                        if let Load::Ready(rows) = &mut self.archive.results {
+                            for (index, text) in previews {
+                                if let Some(row) = rows.get_mut(index) {
+                                    row.snippet = Some(text);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.worker = None;
+                        self.end_session(Some(Key::WorkerUnavailable));
+                    }
+                }
+            }
+            Event::Document(seq, result)
+                if self.user.is_some() && self.archive.document_seq.accepts(seq) =>
+            {
+                self.observe(result.as_ref().map_err(|error| *error));
+                self.archive.document = match result {
+                    Ok(document) => Load::Ready(document),
+                    Err(error) => Load::Failed(error),
+                };
+            }
+            Event::Health(result) if self.user.is_some() => self.observe(result),
+            Event::SessionExpired if self.user.is_some() => {
+                self.end_session(Some(Key::SessionExpired))
+            }
+            Event::WorkerUnavailable => {
+                self.worker = None;
+                self.end_session(Some(Key::WorkerUnavailable));
+            }
+            _ => {}
+        }
+    }
+
+    fn observe<T>(&mut self, result: Result<T, NetError>) {
+        match result {
+            Ok(_) => {
+                self.connection = Connection::Online;
+                self.verified = true;
+            }
+            Err(error) if error.is_transport_failure() => self.connection = Connection::Offline,
+            Err(_) => self.connection = Connection::Online,
+        }
+    }
+
+    fn connecting_if_offline(&mut self) {
+        if matches!(self.connection, Connection::Offline) {
+            self.connection = Connection::Connecting;
+        }
+    }
+
+    fn fetch_results(&mut self) {
+        self.archive.debounce.clear();
+        self.archive.previews_loading = false;
+        let seq = self.archive.result_seq.advance();
+        let query = self.archive.query.trim();
+        let command = if query.is_empty() {
+            Command::ListDocuments { seq }
+        } else {
+            Command::Search {
+                seq,
+                q: query.to_owned(),
+            }
+        };
+        if self.send(command) {
+            self.archive.results = Load::Loading;
+            self.connecting_if_offline();
+        }
+    }
+
+    fn query_changed(&mut self, now: Instant) {
+        self.archive.selection.clear();
+        self.archive.reselect = None;
+        self.archive.scroll_to = Some(0);
+        self.archive.result_seq.advance();
+        self.archive.results = Load::Loading;
+        if self.archive.query.trim().is_empty() {
+            self.fetch_results();
+        } else {
+            self.archive.debounce.schedule(now);
+        }
+    }
+
+    fn fetch_previews(&mut self, visible: Range<usize>) {
+        if self.archive.previews_loading || !self.archive.query.trim().is_empty() {
+            return;
+        }
+        let Load::Ready(results) = &self.archive.results else {
+            return;
+        };
+        let rows: Vec<_> = visible
+            .filter_map(|index| {
+                let row = results.get(index)?;
+                row.snippet.is_none().then(|| (index, row.meta.id.clone()))
+            })
+            .take(PREVIEW_BATCH_SIZE)
+            .collect();
+        if !rows.is_empty()
+            && self.send(Command::Previews {
+                seq: self.archive.result_seq.current(),
+                rows,
+            })
+        {
+            self.archive.previews_loading = true;
+        }
+    }
+
+    fn open_row(&mut self, index: usize) {
+        if let Load::Ready(rows) = &self.archive.results
+            && let Some(row) = rows.get(index)
+        {
+            let id = row.meta.id.clone();
+            self.archive.selection.select(index);
+            self.open_document(id);
+        }
+    }
+
+    fn open_document(&mut self, id: String) {
+        if matches!(self.archive.document, Load::Ready(_) | Load::Loading)
+            && self.archive.document_id.as_ref() == Some(&id)
+        {
+            return;
+        }
+        let seq = self.archive.document_seq.advance();
+        if self.send(Command::OpenDocument {
+            seq,
+            id: id.clone(),
+        }) {
+            self.archive.document = Load::Loading;
+            self.archive.document_id = Some(id);
+            self.connecting_if_offline();
+        }
+    }
+
+    fn search_keys(&mut self, ctx: &Context, now: Instant) {
+        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)) {
+            self.focus_search = true;
+        }
+        let focus = ctx.memory(|memory| memory.focused());
+        let query_focused = focus.is_none() || focus == Some(search::input_id());
+        let key = ctx.input_mut(|input| {
+            if input.consume_key(Modifiers::NONE, EguiKey::Escape) {
+                return Some(SearchKey::Escape);
+            }
+            for (key, action) in [
+                (EguiKey::ArrowUp, SearchKey::Up),
+                (EguiKey::ArrowDown, SearchKey::Down),
+            ] {
+                if input.consume_key(Modifiers::NONE, key) {
+                    return Some(action);
+                }
+            }
+            if query_focused && input.consume_key(Modifiers::NONE, EguiKey::Enter) {
+                return Some(SearchKey::Enter);
+            }
+            None
+        });
+        if let Some(key) = key {
+            let count = match &self.archive.results {
+                Load::Ready(rows) => rows.len(),
+                _ => 0,
+            };
+            match self
+                .archive
+                .selection
+                .handle(key, count, self.archive.query.is_empty())
+            {
+                KeyAction::None => {}
+                KeyAction::ScrollTo(index) => self.archive.scroll_to = Some(index),
+                KeyAction::Open(index) => self.open_row(index),
+                KeyAction::ClearQuery => {
+                    let selected = match &self.archive.results {
+                        Load::Ready(rows) => self
+                            .archive
+                            .selection
+                            .index()
+                            .and_then(|index| rows.get(index))
+                            .map(|row| row.meta.id.clone()),
+                        _ => None,
+                    };
+                    self.archive.query.clear();
+                    self.query_changed(now);
+                    self.archive.reselect = selected;
+                    self.focus_search = true;
+                }
+                KeyAction::ClearSelection => {
+                    self.archive.reselect = None;
+                    self.archive.document_seq.advance();
+                    self.archive.document = Load::Empty;
+                    self.archive.document_id = None;
+                    self.focus_search = true;
+                }
+            }
+        }
+    }
+
+    fn archive_ui(&mut self, ui: &mut Ui, lang: Lang) {
+        if search::bar(
+            ui,
+            lang,
+            &mut self.archive.query,
+            std::mem::take(&mut self.focus_search),
+        ) {
+            let now = Instant::now();
+            self.query_changed(now);
+            if let Some(remaining) = self.archive.debounce.remaining(now) {
+                ui.ctx().request_repaint_after(remaining);
+            }
+        }
+        let scroll_to = if matches!(self.archive.results, Load::Ready(_)) {
+            self.archive.scroll_to.take()
+        } else {
+            None
+        };
+        let actions = search::results(
+            ui,
+            lang,
+            &self.archive.results,
+            self.archive.query.trim().is_empty(),
+            self.archive.selection.index(),
+            scroll_to,
+        );
+        if let Some(index) = actions.selected {
+            self.open_row(index);
+            self.focus_search = true;
+            ui.ctx().request_repaint();
+        }
+        if actions.retry {
+            self.fetch_results();
+        }
+        self.fetch_previews(actions.visible);
+        if viewer::show(
+            ui,
+            lang,
+            &self.archive.document,
+            &mut self.archive.markdown_cache,
+            self.archive.document_seq.current(),
+        ) && let Some(id) = self.archive.document_id.clone()
+        {
+            self.open_document(id);
+        }
+    }
+
+    fn login_ui(&mut self, ui: &mut Ui, lang: Lang) {
+        let error = if let Some(config) = &self.config_error {
+            Some((config.key(), Some(config.path())))
+        } else {
+            self.login_error.map(|key| {
+                let path = matches!(key, Key::CaMissing | Key::CaInvalid)
+                    .then_some(self.ca_path.as_path());
+                (key, path)
+            })
+        };
+        let action = login::show(
+            ui.ctx(),
+            lang,
+            login::View {
+                server: &mut self.server,
+                username: &mut self.preferences.username,
+                password: &mut self.password,
+                error,
+                pending: self.login_pending,
+                enabled: self.worker.is_some(),
+                focus: std::mem::take(&mut self.focus_login),
+                icon: self.icon.as_ref(),
+            },
+        );
+        if let Ok(url) = Api::server_url(&self.server) {
+            self.preferences.server_url = url.as_str().trim_end_matches('/').to_owned();
+        }
+        if let Some(action) = action {
+            self.submit(action, ui.ctx());
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.receive();
+        if self.user.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.search_keys(ctx, now);
+        if self.archive.debounce.take_due(now) {
+            self.fetch_results();
+        }
+        if let Some(remaining) = self.archive.debounce.remaining(now) {
+            ctx.request_repaint_after(remaining);
+        }
+        if let Some(next) = self.next_health {
+            let next = if now >= next && self.send(Command::Health) {
+                let next = now + HEALTH_INTERVAL;
+                self.next_health = Some(next);
+                next
+            } else {
+                next
+            };
+            if self.user.is_some() {
+                ctx.request_repaint_after(next.saturating_duration_since(now));
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let logout = status::show(
+            ui,
+            &mut self.preferences.lang,
+            self.connection,
+            self.verified,
+            self.user.as_ref(),
+        );
+        if logout && self.send(Command::Logout) {
+            self.end_session(None);
+        }
+        let lang = self.preferences.lang;
+        if self.user.is_some() {
+            self.archive_ui(ui, lang);
+        } else {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(theme::BG))
+                .show(ui, |ui| {
+                    self.login_ui(ui, lang);
+                });
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, PREFERENCES, &self.preferences);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+}
