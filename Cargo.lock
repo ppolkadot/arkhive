@@ -4035,6 +4035,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

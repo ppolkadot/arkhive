@@ -10,6 +10,7 @@ pub enum Action {
     None,
     Retry,
     Pin,
+    Edit,
 }
 
 pub fn show(
@@ -19,6 +20,7 @@ pub fn show(
     cache: &mut CommonMarkCache,
     version: u64,
     pinned: bool,
+    staff: bool,
 ) -> Action {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(theme::BG))
@@ -70,6 +72,9 @@ pub fn show(
                                 });
                                 if pin.clicked() {
                                     action = Action::Pin;
+                                }
+                                if staff && ui.button(t(lang, Key::EditDocument)).clicked() {
+                                    action = Action::Edit;
                                 }
                             });
                             header(ui, lang, document);

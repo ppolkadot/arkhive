@@ -47,6 +47,7 @@ pub enum IndexError {
 
 pub(crate) struct IndexedDoc {
     pub(crate) document: Document,
+    source: Option<PathBuf>,
     pub(crate) title_words: HashSet<String>,
     pub(crate) tag_words: HashSet<String>,
     pub(crate) department_words: HashSet<String>,
@@ -59,7 +60,7 @@ impl IndexedDoc {
         department.is_none_or(|name| name == self.document.meta.department)
     }
 
-    fn new(document: Document) -> IndexedDoc {
+    fn new(document: Document, source: Option<PathBuf>) -> IndexedDoc {
         let meta = &document.meta;
         let title_words = tokenize(&normalize(&meta.title)).into_iter().collect();
         let tag_words = meta
@@ -75,6 +76,7 @@ impl IndexedDoc {
         let preview = crate::search::snippet(&document.body, &[]);
         IndexedDoc {
             document,
+            source,
             preview,
             title_words,
             tag_words,
@@ -135,7 +137,7 @@ impl Index {
                 path: path.clone(),
                 source,
             })?;
-            sources.push((path.display().to_string(), document));
+            sources.push((Some(path), document));
         }
         Index::from_sources(sources)
     }
@@ -143,16 +145,19 @@ impl Index {
     pub fn from_documents(documents: Vec<Document>) -> Result<Index, IndexError> {
         let sources = documents
             .into_iter()
-            .map(|document| (document.meta.id.clone(), document))
+            .map(|document| (None, document))
             .collect();
         Index::from_sources(sources)
     }
 
-    fn from_sources(sources: Vec<(String, Document)>) -> Result<Index, IndexError> {
+    fn from_sources(sources: Vec<(Option<PathBuf>, Document)>) -> Result<Index, IndexError> {
         let mut index = Index::default();
         let mut origins: HashMap<String, String> = HashMap::new();
-        for (origin, document) in sources {
+        for (source, document) in sources {
             let id = document.meta.id.clone();
+            let origin = source
+                .as_ref()
+                .map_or_else(|| id.clone(), |path| path.display().to_string());
             if let Some(first) = origins.get(&id) {
                 return Err(IndexError::DuplicateId {
                     id,
@@ -161,7 +166,7 @@ impl Index {
                 });
             }
             origins.insert(id, origin);
-            index.docs.push(IndexedDoc::new(document));
+            index.docs.push(IndexedDoc::new(document, source));
         }
         Ok(index)
     }
@@ -213,6 +218,17 @@ impl Index {
             .map(|doc| &doc.document)
     }
 
+    pub(crate) fn source(&self, id: &str) -> Option<(&Document, &Path)> {
+        let entry = self.docs.iter().find(|doc| doc.document.meta.id == id)?;
+        Some((&entry.document, entry.source.as_deref()?))
+    }
+
+    pub(crate) fn put(&mut self, document: Document, path: PathBuf) {
+        self.docs
+            .retain(|entry| entry.document.meta.id != document.meta.id);
+        self.docs.push(IndexedDoc::new(document, Some(path)));
+    }
+
     pub fn list(&self, role: Role) -> Vec<DocumentMeta> {
         let mut metas: Vec<DocumentMeta> = self
             .visible(role)
@@ -230,7 +246,12 @@ pub fn parse_document(text: &str) -> Result<Document, ParseError> {
     validate_meta(&meta)?;
     validate_date(front, &meta)?;
     let body = body.replace("\r\n", "\n");
-    Ok(Document { meta, body })
+    let revision = hex::encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()));
+    Ok(Document {
+        meta,
+        body,
+        revision,
+    })
 }
 
 fn split_front_matter(text: &str) -> Result<(&str, &str), ParseError> {
@@ -337,6 +358,7 @@ mod tests {
 
     fn document(id: &str, access: AccessLevel) -> Document {
         Document {
+            revision: String::new(),
             meta: DocumentMeta {
                 id: id.to_owned(),
                 title: format!("Title {id}"),

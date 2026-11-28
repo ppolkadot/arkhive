@@ -9,8 +9,8 @@ use axum::routing::{get, post};
 use axum::{Json, extract};
 use serde::Deserialize;
 use shared::api::{
-    DEFAULT_SEARCH_LIMIT, DEPARTMENTS, DOCUMENTS, GUEST, HEALTH, LOGIN, MAX_QUERY_LEN,
-    MAX_SEARCH_LIMIT, ME, RELOAD, SEARCH,
+    DEFAULT_SEARCH_LIMIT, DEPARTMENTS, DOCUMENTS, GUEST, HEALTH, LOGIN, MAX_DOCUMENT_REQUEST_BYTES,
+    MAX_QUERY_LEN, MAX_SEARCH_LIMIT, ME, RELOAD, SEARCH,
 };
 use shared::{
     Document, DocumentListItem, HealthResponse, LoginRequest, LoginResponse, Role, SearchResponse,
@@ -69,6 +69,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .merge(limited)
         .merge(crate::accounts::router())
         .layer(RequestBodyLimitLayer::new(crate::MAX_BODY_BYTES))
+        .merge(
+            crate::documents::write_routes()
+                .layer(RequestBodyLimitLayer::new(MAX_DOCUMENT_REQUEST_BYTES)),
+        )
 }
 
 pub async fn not_found() -> AppError {
@@ -154,7 +158,7 @@ async fn departments(user: AuthUser, State(state): State<AppState>) -> Json<Vec<
 
 async fn reload(user: AuthUser, State(state): State<AppState>) -> Result<StatusCode, AppError> {
     user.require_staff()?;
-    state.documents.reload().await?;
+    state.documents.reload(state.users, user).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -12,6 +12,12 @@ pub const DEPARTMENTS: &str = "/departments";
 pub const RELOAD: &str = "/admin/reload";
 pub const SEARCH: &str = "/search";
 
+pub const MAX_DOCUMENT_REQUEST_BYTES: usize = 1024 * 1024;
+pub const MAX_DOCUMENT_TITLE: usize = 160;
+pub const MAX_DEPARTMENT_NAME: usize = 80;
+pub const MAX_TAGS: usize = 20;
+pub const MAX_TAG_LEN: usize = 40;
+
 pub const MAX_QUERY_LEN: usize = 200;
 pub const MAX_SEARCH_LIMIT: usize = 50;
 pub const DEFAULT_SEARCH_LIMIT: usize = 20;

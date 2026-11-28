@@ -1,10 +1,23 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use shared::api::{DOCUMENTS, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS};
+use shared::{Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::Mutex;
 
+use crate::auth::{AuthUser, StaffUser};
 use crate::error::AppError;
-use crate::index::{Index, IndexError};
+use crate::index::{Index, IndexError, normalize, parse_document};
+use crate::routes::{ApiJson, ApiPath};
+use crate::users::UserStore;
+use crate::{AppState, atomic};
 
 pub struct DocumentStore {
     dir: PathBuf,
@@ -32,11 +45,72 @@ impl DocumentStore {
         *self.index.write().expect("document index lock poisoned") = Arc::new(index);
     }
 
-    pub async fn reload(self: &Arc<Self>) -> Result<(), AppError> {
-        self.write(|store| {
+    pub async fn reload(
+        self: &Arc<Self>,
+        users: Arc<UserStore>,
+        actor: AuthUser,
+    ) -> Result<(), AppError> {
+        self.write(move |store| {
+            require_current_staff(&users, &actor)?;
             let index = Index::load_dir(&store.dir).map_err(index_error)?;
             store.publish(index);
             Ok(())
+        })
+        .await
+    }
+
+    async fn save(
+        self: &Arc<Self>,
+        users: Arc<UserStore>,
+        actor: AuthUser,
+        target: Option<(String, String)>,
+        draft: DocumentDraft,
+    ) -> Result<Document, AppError> {
+        let draft = validate(draft)?;
+        self.write(move |store| {
+            require_current_staff(&users, &actor)?;
+            let mut index = Index::load_dir(&store.dir).map_err(index_error)?;
+            let (id, path, replace) = match target {
+                Some((id, expected)) => {
+                    let (document, path) = index.source(&id).ok_or(AppError::NotFound)?;
+                    if document.revision != expected {
+                        return Err(AppError::Conflict(
+                            "Document revision has changed".to_owned(),
+                        ));
+                    }
+                    (id, path.to_owned(), true)
+                }
+                None => {
+                    let id = slug(&draft.title);
+                    if index.get(Role::Staff, &id).is_some() {
+                        return Err(AppError::Conflict("Document ID already exists".to_owned()));
+                    }
+                    let path = store.dir.join(format!("{id}.md"));
+                    (id, path, false)
+                }
+            };
+            let meta = DocumentMeta {
+                id,
+                title: draft.title,
+                department: draft.department,
+                tags: draft.tags,
+                access: draft.access,
+                updated: Utc::now().date_naive(),
+            };
+            let text = format!(
+                "---\n{}\n---\n{}",
+                serde_json::to_string(&meta)
+                    .map_err(|error| AppError::internal(error.to_string()))?,
+                draft.body
+            );
+            let document =
+                parse_document(&text).map_err(|error| AppError::bad_request(error.to_string()))?;
+            index.put(document.clone(), path.clone());
+            let temp =
+                atomic::stage(&path, text.as_bytes()).map_err(|error| file_error(&path, error))?;
+            atomic::commit(temp, &path, replace).map_err(|error| file_error(&path, error))?;
+            store.publish(index);
+            Ok(document)
         })
         .await
     }
@@ -72,5 +146,97 @@ fn index_error(error: IndexError) -> AppError {
             file(second.as_ref())
         )),
         error => AppError::internal(error.to_string()),
+    }
+}
+
+pub(crate) fn write_routes() -> Router<AppState> {
+    Router::new()
+        .route(DOCUMENTS, post(create))
+        .route(&format!("{DOCUMENTS}/{{id}}"), put(update))
+}
+
+async fn create(
+    StaffUser(actor): StaffUser,
+    State(state): State<AppState>,
+    ApiJson(draft): ApiJson<DocumentDraft>,
+) -> Result<(StatusCode, Json<Document>), AppError> {
+    let document = state
+        .documents
+        .save(state.users, actor, None, draft)
+        .await?;
+    Ok((StatusCode::CREATED, Json(document)))
+}
+
+async fn update(
+    StaffUser(actor): StaffUser,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(update): ApiJson<DocumentUpdate>,
+) -> Result<Json<Document>, AppError> {
+    state
+        .documents
+        .save(
+            state.users,
+            actor,
+            Some((id, update.revision)),
+            update.draft,
+        )
+        .await
+        .map(Json)
+}
+
+fn require_current_staff(users: &UserStore, actor: &AuthUser) -> Result<(), AppError> {
+    if users.current(actor)?.role == Role::Staff {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
+fn validate(mut draft: DocumentDraft) -> Result<DocumentDraft, AppError> {
+    let text = |value: &mut String, limit, field| {
+        *value = value.trim().to_owned();
+        if value.is_empty() || value.chars().count() > limit || value.chars().any(char::is_control)
+        {
+            return Err(AppError::bad_request(format!("Invalid {field}")));
+        }
+        Ok(())
+    };
+    text(&mut draft.title, MAX_DOCUMENT_TITLE, "title")?;
+    text(&mut draft.department, MAX_DEPARTMENT_NAME, "department")?;
+    if draft.tags.len() > MAX_TAGS {
+        return Err(AppError::bad_request("Too many tags"));
+    }
+    for tag in &mut draft.tags {
+        text(tag, MAX_TAG_LEN, "tag")?;
+    }
+    Ok(draft)
+}
+
+fn slug(title: &str) -> String {
+    let normalized = normalize(title);
+    let parts = normalized
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty());
+    let slug = parts.collect::<Vec<_>>().join("-");
+    let slug = slug[..slug.len().min(80)].trim_end_matches('-');
+    match slug {
+        "" => "document".to_owned(),
+        "con" | "prn" | "aux" | "nul" => format!("doc-{slug}"),
+        _ if slug.len() == 4
+            && (slug.starts_with("com") || slug.starts_with("lpt"))
+            && slug.as_bytes()[3].is_ascii_digit() =>
+        {
+            format!("doc-{slug}")
+        }
+        _ => slug.to_owned(),
+    }
+}
+
+fn file_error(path: &Path, error: std::io::Error) -> AppError {
+    if error.kind() == ErrorKind::AlreadyExists {
+        AppError::Conflict("Document file already exists".to_owned())
+    } else {
+        AppError::internal(format!("cannot write {}: {error}", path.display()))
     }
 }
