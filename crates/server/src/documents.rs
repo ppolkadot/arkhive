@@ -69,7 +69,8 @@ impl DocumentStore {
         let draft = validate(draft)?;
         self.write(move |store| {
             require_current_staff(&users, &actor)?;
-            let mut index = Index::load_dir(&store.dir).map_err(index_error)?;
+            let mut index = Index::load_dir(&store.dir)
+                .map_err(|error| AppError::internal(format!("cannot index documents: {error}")))?;
             let (id, path, replace) = match target {
                 Some((id, expected)) => {
                     let (document, path) = index.source(&id).ok_or(AppError::NotFound)?;
