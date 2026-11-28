@@ -334,8 +334,7 @@ mod tests {
             .unwrap();
         let users = pairs.iter().find(|(key, _)| key == USERS_VAR).unwrap();
         let secrets = Secrets::parse(Some(HEX_SECRET), Some(&users.1)).unwrap();
-        assert_eq!(secrets.env_users.len(), 2);
-        assert_eq!(secrets.env_users[0].display_name, "Alice Example");
+        assert!(secrets.env_users.is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
+use shared::Role;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lang {
@@ -55,6 +56,8 @@ translations! {
     Retry => "Retry", "Tentar novamente";
     Guest => "Guest", "Visitante";
     Staff => "Staff", "Equipe";
+    VisitorAccount => "Visitor", "Visitante";
+    StaffAccount => "Staff User", "Usuário da equipe";
     Internal => "Internal", "Interno";
     Public => "Public", "Público";
     Updated => "Updated", "Atualizado";
@@ -84,6 +87,19 @@ translations! {
     WorkerUnavailable => "Networking is unavailable. Restart Arkhive.", "A conexão de rede está indisponível. Reinicie o Arkhive.";
 }
 
+pub(crate) fn account_name(lang: Lang, role: Role, name: &str) -> &str {
+    let key = [
+        (Role::Guest, Key::Guest),
+        (Role::Guest, Key::VisitorAccount),
+        (Role::Staff, Key::StaffAccount),
+    ]
+    .into_iter()
+    .find_map(|(account_role, key)| {
+        (role == account_role && name == t(Lang::En, key)).then_some(key)
+    });
+    key.map_or(name, |key| t(lang, key))
+}
+
 pub fn date(lang: Lang, date: NaiveDate) -> String {
     match lang {
         Lang::En => date.format("%b %-d, %Y").to_string(),
@@ -103,8 +119,9 @@ pub fn date(lang: Lang, date: NaiveDate) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::i18n::{Key, Lang, date, t};
+    use crate::i18n::{Key, Lang, account_name, date, t};
     use chrono::NaiveDate;
+    use shared::Role;
 
     #[test]
     fn translations_cover_every_key() {
@@ -128,5 +145,23 @@ mod tests {
         let updated = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
         assert_eq!(date(Lang::En, updated), "Sep 14, 2026");
         assert_eq!(date(Lang::Pt, updated), "14 set 2026");
+    }
+
+    #[test]
+    fn portuguese_status_translates_bundled_account_names() {
+        assert_eq!(account_name(Lang::Pt, Role::Guest, "Guest"), "Visitante");
+        assert_eq!(account_name(Lang::Pt, Role::Guest, "Visitor"), "Visitante");
+        assert_eq!(
+            account_name(Lang::Pt, Role::Staff, "Staff User"),
+            "Usuário da equipe"
+        );
+        assert_eq!(
+            account_name(Lang::Pt, Role::Staff, "Shift Lead"),
+            "Shift Lead"
+        );
+        assert_eq!(
+            account_name(Lang::En, Role::Staff, "Staff User"),
+            "Staff User"
+        );
     }
 }
