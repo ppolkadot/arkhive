@@ -51,13 +51,16 @@ pub fn show(
                         Role::Guest => Key::Guest,
                         Role::Staff => Key::Staff,
                     };
-                    theme::chip(ui, t(*lang, role), theme::TEXT);
+                    let role = t(*lang, role);
+                    theme::chip(ui, role, theme::TEXT);
                     let name = account_name(*lang, user.role, &user.display_name);
-                    ui.add_sized(
-                        egui::vec2(108.0, 20.0),
-                        egui::Label::new(RichText::new(name).size(12.0)).truncate(),
-                    )
-                    .on_hover_text(name);
+                    if name != role {
+                        ui.add_sized(
+                            egui::vec2(108.0, 20.0),
+                            egui::Label::new(RichText::new(name).size(12.0)).truncate(),
+                        )
+                        .on_hover_text(name);
+                    }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

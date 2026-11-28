@@ -80,7 +80,7 @@ Select Continue as guest to open a public session without a password. Set `clien
 
 ## Private documents and accounts
 
-Create `private-data/` and set `server.documents_dir` to that directory. Set `server.users_path` to `users.local.json` and define your accounts there using the same format as `data/users.json` with Argon2id password hashes. Git ignores both paths.
+Create `private-data/` and set `server.documents_dir` to that directory. Add accounts to `ARKHIVE_USERS` in `.env` as `username:password:role:Display Name`, wrapped in single quotes. To drop the bundled logins, set `server.users_path` to `users.local.json` containing `[]`. Git ignores both paths and `.env`.
 
 Replace the bundled passwords before real use. The server resolves relative paths against the config file's directory. It looks for `.env` beside the config file first and uses the working directory if that file is missing. Keep `.env` and private keys on the server.
 
@@ -116,7 +116,7 @@ Documents appear in the language in which they were written. Searching for `feri
 
 The default installation includes the client, server and documents. Choose Client only if a server is already available. For local use, open Arkhive Server from the Start menu, then open Arkhive. Setup generates the server certificate and secret.
 
-Setup keeps existing configuration and account files. After upgrading, set `server.host` to `127.0.0.1` for local use. For a clean collection, point `server.documents_dir` to a new folder and copy the documents you want to keep. For LAN access, rerun certgen with the same `--host`.
+Setup keeps `config.json` and `.env` and replaces the bundled documents and `data/users.json`. After upgrading from 1.0.0, set `server.host` to `127.0.0.1` for local use. For LAN access, rerun certgen with the same `--host`.
 
 Build the installer in PowerShell.
 
