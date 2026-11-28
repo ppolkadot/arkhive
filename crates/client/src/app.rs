@@ -391,6 +391,7 @@ impl App {
                 }
                 if matches!(result, Ok(AccountsReply::PasswordChanged))
                     || matches!(self.archive.results, Load::Loading)
+                    || matches!(self.archive.document, Load::Loading)
                 {
                     self.send(Command::Departments);
                     self.fetch_results();
@@ -442,7 +443,7 @@ impl App {
                     Err(error) => Load::Failed(error),
                 };
             }
-            Event::GuestAvailability(server, allowed) if server == self.server.trim() => {
+            Event::GuestAvailability(server, Some(allowed)) if server == self.server.trim() => {
                 self.guest_availability = Some((server, allowed));
             }
             Event::Health(result) if self.user.is_some() => self.observe(result),
@@ -584,28 +585,8 @@ impl App {
     }
 
     fn search_keys(&mut self, ctx: &Context, now: Instant) {
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)) {
-            self.focus_search = true;
-        }
-        let focus = ctx.memory(|memory| memory.focused());
-        let query_focused = focus.is_none() || focus == Some(search::input_id());
-        let key = ctx.input_mut(|input| {
-            if input.consume_key(Modifiers::NONE, EguiKey::Escape) {
-                return Some(SearchKey::Escape);
-            }
-            for (key, action) in [
-                (EguiKey::ArrowUp, SearchKey::Up),
-                (EguiKey::ArrowDown, SearchKey::Down),
-            ] {
-                if input.consume_key(Modifiers::NONE, key) {
-                    return Some(action);
-                }
-            }
-            if query_focused && input.consume_key(Modifiers::NONE, EguiKey::Enter) {
-                return Some(SearchKey::Enter);
-            }
-            None
-        });
+        let (focus_search, key) = read_search_shortcuts(ctx, self.shortcuts_available());
+        self.focus_search |= focus_search;
         if let Some(key) = key {
             let count = match &self.archive.results {
                 Load::Ready(rows) => rows.len(),
@@ -768,7 +749,8 @@ impl App {
         }
         if let Some(due) = self.probe_due {
             if now >= due {
-                self.probe_due = None;
+                self.probe_due = Some(now + HEALTH_INTERVAL);
+                ctx.request_repaint_after(HEALTH_INTERVAL);
                 self.send(Command::Probe {
                     server: server.to_owned(),
                 });
@@ -826,9 +808,7 @@ impl eframe::App for App {
             return;
         }
         let now = Instant::now();
-        if self.shortcuts_available() {
-            self.search_keys(ctx, now);
-        }
+        self.search_keys(ctx, now);
         if ctx.input(|input| input.viewport().close_requested())
             && self
                 .editor
@@ -947,6 +927,33 @@ impl eframe::App for App {
     }
 }
 
+fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<SearchKey>) {
+    if !available {
+        return (false, None);
+    }
+    let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
+    let focus = ctx.memory(|memory| memory.focused());
+    let query_focused = focus.is_none() || focus == Some(search::input_id());
+    let key = ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::NONE, EguiKey::Escape) {
+            return Some(SearchKey::Escape);
+        }
+        for (key, action) in [
+            (EguiKey::ArrowUp, SearchKey::Up),
+            (EguiKey::ArrowDown, SearchKey::Down),
+        ] {
+            if input.consume_key(Modifiers::NONE, key) {
+                return Some(action);
+            }
+        }
+        if query_focused && input.consume_key(Modifiers::NONE, EguiKey::Enter) {
+            return Some(SearchKey::Enter);
+        }
+        None
+    });
+    (focus_search, key)
+}
+
 fn should_show_password_warning(user: Option<&User>, dismissed: bool) -> bool {
     !dismissed && user.is_some_and(|user| user.info.admin && user.info.default_password)
 }
@@ -975,6 +982,59 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn editor_blocks_global_shortcuts_without_consuming_text_input() {
+        let context = Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let input = egui::RawInput {
+            events: vec![
+                key(EguiKey::K, Modifiers::CTRL),
+                key(EguiKey::ArrowUp, Modifiers::NONE),
+                key(EguiKey::ArrowDown, Modifiers::NONE),
+                key(EguiKey::Escape, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            let (focus, key) = read_search_shortcuts(ctx, false);
+            assert!(!focus);
+            assert!(key.is_none());
+            let (focus, key) = read_search_shortcuts(ctx, true);
+            assert!(focus);
+            assert!(matches!(key, Some(SearchKey::Escape)));
+            assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowUp)));
+            assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowDown)));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn pins_and_motion_survive_restart_with_separate_account_scopes() {
+        let mut storage = PreferencesStorage(None);
+        let (_, mut preferences) = startup_settings(None, Some(&storage), Lang::En);
+        preferences.pins.insert(
+            "archive-account-one".to_owned(),
+            vec!["document-one".to_owned()],
+        );
+        preferences.pins.insert(
+            "archive-account-two".to_owned(),
+            vec!["document-two".to_owned()],
+        );
+        preferences.reduce_motion = true;
+        eframe::set_value(&mut storage, PREFERENCES, &preferences);
+        let (_, reopened) = startup_settings(None, Some(&storage), Lang::Pt);
+        assert_eq!(reopened.pins, preferences.pins);
+        assert!(reopened.reduce_motion);
+        assert_eq!(reopened.lang, Lang::En);
     }
 
     #[test]

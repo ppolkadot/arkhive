@@ -320,12 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn env_admin_is_staff_with_account_permissions() {
+        let secrets =
+            Secrets::parse(Some(HEX_SECRET), Some("operator:temporary:admin:Operator")).unwrap();
+        assert_eq!(secrets.env_users[0].role, Role::Staff);
+        assert!(secrets.env_users[0].admin);
+    }
+
+    #[test]
     fn bad_user_entries_are_refused_without_echoing_them() {
         for raw in [
             "alice:pw:staff",
             ":pw:staff:Alice",
             "alice::staff:Alice",
-            "alice:pw:admin:Alice",
+            "alice:pw:owner:Alice",
             "alice:pw:staff: ",
         ] {
             let error = Secrets::parse(Some(HEX_SECRET), Some(raw)).err().unwrap();
