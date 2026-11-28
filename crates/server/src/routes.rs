@@ -2,17 +2,18 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, extract};
 use serde::Deserialize;
 use shared::api::{
-    DEFAULT_SEARCH_LIMIT, DOCUMENTS, GUEST, HEALTH, LOGIN, MAX_QUERY_LEN, MAX_SEARCH_LIMIT, ME,
-    SEARCH,
+    DEFAULT_SEARCH_LIMIT, DEPARTMENTS, DOCUMENTS, GUEST, HEALTH, LOGIN, MAX_QUERY_LEN,
+    MAX_SEARCH_LIMIT, ME, RELOAD, SEARCH,
 };
 use shared::{
-    Document, DocumentMeta, HealthResponse, LoginRequest, LoginResponse, Role, SearchResponse,
+    Document, DocumentListItem, HealthResponse, LoginRequest, LoginResponse, Role, SearchResponse,
     SessionInfo,
 };
 use tower_http::limit::RequestBodyLimitLayer;
@@ -20,7 +21,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::AppError;
-use crate::search::search;
+use crate::search::search_department;
 use crate::users::GUEST_DISPLAY_NAME;
 use crate::users::GUEST_USERNAME;
 
@@ -40,6 +41,12 @@ struct ApiPath<T>(T);
 struct SearchParams {
     q: Option<String>,
     limit: Option<usize>,
+    department: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    department: Option<String>,
 }
 
 pub fn router(state: &AppState) -> Router<AppState> {
@@ -55,6 +62,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route(HEALTH, get(health))
         .route(ME, get(me))
         .route(DOCUMENTS, get(list_documents))
+        .route(DEPARTMENTS, get(departments))
+        .route(RELOAD, post(reload))
         .route(&format!("{DOCUMENTS}/{{id}}"), get(get_document))
         .route(SEARCH, get(search_documents))
         .merge(limited)
@@ -130,8 +139,27 @@ async fn me(user: AuthUser) -> Json<SessionInfo> {
     Json(user.session_info())
 }
 
-async fn list_documents(user: AuthUser, State(state): State<AppState>) -> Json<Vec<DocumentMeta>> {
-    Json(state.index.list(user.role))
+async fn departments(user: AuthUser, State(state): State<AppState>) -> Json<Vec<String>> {
+    Json(state.documents.snapshot().departments(user.role))
+}
+
+async fn reload(user: AuthUser, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+    user.require_staff()?;
+    state.documents.reload().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_documents(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(params): ApiQuery<ListParams>,
+) -> Json<Vec<DocumentListItem>> {
+    Json(
+        state
+            .documents
+            .snapshot()
+            .list_items(user.role, params.department.as_deref()),
+    )
 }
 
 async fn get_document(
@@ -139,12 +167,10 @@ async fn get_document(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Document>, AppError> {
-    state
-        .index
-        .get(user.role, &id)
-        .cloned()
-        .map(Json)
-        .ok_or(AppError::NotFound)
+    let index = state.documents.snapshot();
+    let document = index.get(user.role, &id).ok_or(AppError::NotFound)?;
+    tracing::info!(target: "access", user = %user.username, role = ?user.role, doc = %id, action = "view");
+    Ok(Json(document.clone()))
 }
 
 async fn search_documents(
@@ -165,5 +191,11 @@ async fn search_documents(
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
-    Ok(Json(search(&state.index, user.role, query, limit)))
+    Ok(Json(search_department(
+        &state.documents.snapshot(),
+        user.role,
+        query,
+        limit,
+        params.department.as_deref(),
+    )))
 }

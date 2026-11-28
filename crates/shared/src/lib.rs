@@ -39,6 +39,14 @@ pub struct DocumentMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentListItem {
+    #[serde(flatten)]
+    pub meta: DocumentMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     pub meta: DocumentMeta,
     pub body: String,

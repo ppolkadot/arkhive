@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use shared::{Document, DocumentMeta, Role};
+use shared::{Document, DocumentListItem, DocumentMeta, Role};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -51,9 +51,14 @@ pub(crate) struct IndexedDoc {
     pub(crate) tag_words: HashSet<String>,
     pub(crate) department_words: HashSet<String>,
     pub(crate) body_terms: HashMap<String, u32>,
+    preview: String,
 }
 
 impl IndexedDoc {
+    pub(crate) fn in_department(&self, department: Option<&str>) -> bool {
+        department.is_none_or(|name| name == self.document.meta.department)
+    }
+
     fn new(document: Document) -> IndexedDoc {
         let meta = &document.meta;
         let title_words = tokenize(&normalize(&meta.title)).into_iter().collect();
@@ -67,8 +72,10 @@ impl IndexedDoc {
         for term in tokenize(&normalize(&document.body)) {
             *body_terms.entry(term).or_insert(0) += 1;
         }
+        let preview = crate::search::snippet(&document.body, &[]);
         IndexedDoc {
             document,
+            preview,
             title_words,
             tag_words,
             department_words,
@@ -171,6 +178,33 @@ impl Index {
         self.docs
             .iter()
             .filter(move |doc| role.can_read(doc.document.meta.access))
+    }
+
+    pub fn departments(&self, role: Role) -> Vec<String> {
+        self.visible(role)
+            .map(|doc| doc.document.meta.department.clone())
+            .filter(|department| !department.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn list_items(&self, role: Role, department: Option<&str>) -> Vec<DocumentListItem> {
+        let mut items: Vec<_> = self
+            .visible(role)
+            .filter(|doc| doc.in_department(department))
+            .map(|doc| DocumentListItem {
+                meta: doc.document.meta.clone(),
+                snippet: Some(doc.preview.clone()).filter(|text| !text.is_empty()),
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.meta
+                .updated
+                .cmp(&a.meta.updated)
+                .then_with(|| a.meta.id.cmp(&b.meta.id))
+        });
+        items
     }
 
     pub fn get(&self, role: Role, id: &str) -> Option<&Document> {

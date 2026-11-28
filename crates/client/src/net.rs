@@ -4,14 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use pulldown_cmark::{Event as MarkdownEvent, Parser, TagEnd};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::de::DeserializeOwned;
 use shared::api;
 use shared::{
-    ApiError, Document, DocumentMeta, ErrorCode, HealthResponse, LoginResponse, Role,
-    SearchResponse, SessionInfo,
+    ApiError, Document, DocumentListItem, DocumentMeta, ErrorCode, HealthResponse, LoginResponse,
+    Role, SearchResponse, SessionInfo,
 };
 use tokio::sync::mpsc as commands;
 use tokio::task::{AbortHandle, JoinSet};
@@ -170,7 +169,37 @@ impl Api {
     }
 
     pub async fn documents(&self, token: &str) -> Result<Vec<DocumentMeta>, NetError> {
-        read(self.client.get(self.url(api::DOCUMENTS)).bearer_auth(token)).await
+        Ok(self
+            .list(token, None)
+            .await?
+            .into_iter()
+            .map(|item| item.meta)
+            .collect())
+    }
+
+    pub async fn list(
+        &self,
+        token: &str,
+        department: Option<&str>,
+    ) -> Result<Vec<DocumentListItem>, NetError> {
+        read(
+            department_query(self.client.get(self.url(api::DOCUMENTS)), department)
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn departments(&self, token: &str) -> Result<Vec<String>, NetError> {
+        read(
+            self.client
+                .get(self.url(api::DEPARTMENTS))
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn reload(&self, token: &str) -> Result<(), NetError> {
+        read(self.client.post(self.url(api::RELOAD)).bearer_auth(token)).await
     }
 
     pub async fn document(&self, token: &str, id: &str) -> Result<Document, NetError> {
@@ -182,9 +211,17 @@ impl Api {
     }
 
     pub async fn search(&self, token: &str, query: &str) -> Result<SearchResponse, NetError> {
+        self.search_department(token, query, None).await
+    }
+
+    pub async fn search_department(
+        &self,
+        token: &str,
+        query: &str,
+        department: Option<&str>,
+    ) -> Result<SearchResponse, NetError> {
         read(
-            self.client
-                .get(self.url(api::SEARCH))
+            department_query(self.client.get(self.url(api::SEARCH)), department)
                 .query(&[("q", query), ("limit", &api::MAX_SEARCH_LIMIT.to_string())])
                 .bearer_auth(token),
         )
@@ -192,10 +229,20 @@ impl Api {
     }
 }
 
+fn department_query(request: RequestBuilder, department: Option<&str>) -> RequestBuilder {
+    match department {
+        Some(department) => request.query(&[("department", department)]),
+        None => request,
+    }
+}
+
 async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetError> {
     let response = request.send().await.map_err(request_error)?;
     let status = response.status();
     if status.is_success() {
+        if status == StatusCode::NO_CONTENT {
+            return serde_json::from_str("null").map_err(|_| NetError::InvalidResponse);
+        }
         return response.json().await.map_err(|error| {
             if error.is_decode() {
                 NetError::InvalidResponse
@@ -266,14 +313,14 @@ pub(crate) enum Command {
     Search {
         seq: u64,
         q: String,
+        department: Option<String>,
     },
     ListDocuments {
         seq: u64,
+        department: Option<String>,
     },
-    Previews {
-        seq: u64,
-        rows: Vec<(usize, String)>,
-    },
+    Departments,
+    Reload,
     OpenDocument {
         seq: u64,
         id: String,
@@ -285,12 +332,14 @@ pub(crate) enum Command {
 pub(crate) struct User {
     pub role: Role,
     pub display_name: String,
+    pub pin_scope: String,
 }
 
 pub(crate) enum Event {
     Login(Result<User, NetError>),
     Results(u64, Result<Vec<ResultRow>, NetError>),
-    Previews(u64, Result<Vec<(usize, String)>, NetError>),
+    Departments(Result<Vec<String>, NetError>),
+    Reload(Result<(), NetError>),
     Document(u64, Result<Document, NetError>),
     Health(Result<(), NetError>),
     GuestAvailability(String, bool),
@@ -302,7 +351,8 @@ impl Event {
     fn ends_session(&self) -> bool {
         match self {
             Self::Results(_, Err(error))
-            | Self::Previews(_, Err(error))
+            | Self::Departments(Err(error))
+            | Self::Reload(Err(error))
             | Self::Document(_, Err(error)) => error.ends_session(),
             _ => false,
         }
@@ -327,7 +377,8 @@ enum TaskResult {
 #[derive(Default)]
 struct PendingRequests {
     results: Option<AbortHandle>,
-    previews: Option<AbortHandle>,
+    departments: Option<AbortHandle>,
+    reload: Option<AbortHandle>,
     document: Option<AbortHandle>,
     health: Option<AbortHandle>,
 }
@@ -447,12 +498,17 @@ async fn authenticate(
     credentials: Option<(String, Zeroizing<String>)>,
 ) -> Result<(Session, User), NetError> {
     let api = Api::new(&server, &ca)?;
+    let username = credentials.as_ref().map_or_else(
+        || "guest".to_owned(),
+        |(username, _)| username.trim().to_lowercase(),
+    );
     let response = match credentials {
         Some((username, password)) => api.login(&username, password.as_str()).await?,
         None => api.guest().await?,
     };
     let user = User {
         role: response.role,
+        pin_scope: pin_scope(&api.base, &username),
         display_name: response.display_name,
     };
     Ok((
@@ -471,13 +527,9 @@ fn start_request(
     pending: &mut PendingRequests,
 ) {
     let pending = match request {
-        Command::Search { .. } | Command::ListDocuments { .. } => {
-            if let Some(task) = pending.previews.take() {
-                task.abort();
-            }
-            &mut pending.results
-        }
-        Command::Previews { .. } => &mut pending.previews,
+        Command::Search { .. } | Command::ListDocuments { .. } => &mut pending.results,
+        Command::Departments => &mut pending.departments,
+        Command::Reload => &mut pending.reload,
         Command::OpenDocument { .. } => &mut pending.document,
         Command::Health => &mut pending.health,
         _ => return,
@@ -488,34 +540,37 @@ fn start_request(
     *pending = Some(tasks.spawn(async move {
         let Session { api, token } = session.as_ref();
         let event = match request {
-            Command::Search { seq, q } => Event::Results(
+            Command::Search { seq, q, department } => Event::Results(
                 seq,
-                api.search(token, &q).await.map(|results| {
-                    results
-                        .hits
-                        .into_iter()
-                        .map(|hit| ResultRow {
-                            meta: hit.meta,
-                            snippet: Some(hit.snippet),
-                        })
-                        .collect()
-                }),
+                api.search_department(token, &q, department.as_deref())
+                    .await
+                    .map(|results| {
+                        results
+                            .hits
+                            .into_iter()
+                            .map(|hit| ResultRow {
+                                meta: hit.meta,
+                                snippet: Some(hit.snippet),
+                            })
+                            .collect()
+                    }),
             ),
-            Command::ListDocuments { seq } => Event::Results(
+            Command::ListDocuments { seq, department } => Event::Results(
                 seq,
-                api.documents(token).await.map(|documents| {
-                    documents
-                        .into_iter()
-                        .map(|meta| ResultRow {
-                            meta,
-                            snippet: None,
-                        })
-                        .collect()
-                }),
+                api.list(token, department.as_deref())
+                    .await
+                    .map(|documents| {
+                        documents
+                            .into_iter()
+                            .map(|item| ResultRow {
+                                meta: item.meta,
+                                snippet: item.snippet,
+                            })
+                            .collect()
+                    }),
             ),
-            Command::Previews { seq, rows } => {
-                Event::Previews(seq, document_previews(session, rows).await)
-            }
+            Command::Departments => Event::Departments(api.departments(token).await),
+            Command::Reload => Event::Reload(api.reload(token).await),
             Command::OpenDocument { seq, id } => {
                 Event::Document(seq, api.document(token, &id).await)
             }
@@ -526,65 +581,9 @@ fn start_request(
     }));
 }
 
-async fn document_previews(
-    session: Arc<Session>,
-    rows: Vec<(usize, String)>,
-) -> Result<Vec<(usize, String)>, NetError> {
-    let mut tasks = JoinSet::new();
-    for (index, id) in rows {
-        let session = Arc::clone(&session);
-        tasks.spawn(async move { (index, session.api.document(&session.token, &id).await) });
-    }
-    let mut previews = Vec::with_capacity(tasks.len());
-    while let Some(task) = tasks.join_next().await {
-        let (index, result) = task.map_err(|_| NetError::WorkerUnavailable)?;
-        let text = match result {
-            Ok(document) => snippet(&document.body),
-            Err(error) if error.ends_session() => return Err(error),
-            Err(_) => String::new(),
-        };
-        previews.push((index, text));
-    }
-    Ok(previews)
-}
-
-fn snippet(markdown: &str) -> String {
-    const LIMIT: usize = 220;
-    let mut text = String::new();
-    let mut length = 0;
-    let mut space = false;
-    for event in Parser::new(markdown) {
-        let piece = match &event {
-            MarkdownEvent::Text(piece) | MarkdownEvent::Code(piece) => piece.as_ref(),
-            MarkdownEvent::SoftBreak
-            | MarkdownEvent::HardBreak
-            | MarkdownEvent::End(
-                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
-            ) => " ",
-            _ => continue,
-        };
-        for ch in piece.chars() {
-            if ch.is_whitespace() {
-                space = length != 0;
-                continue;
-            }
-            if length + usize::from(space) >= LIMIT {
-                if length == LIMIT {
-                    text.pop();
-                }
-                text.push('…');
-                return text;
-            }
-            if space {
-                text.push(' ');
-                length += 1;
-                space = false;
-            }
-            text.push(ch);
-            length += 1;
-        }
-    }
-    text
+fn pin_scope(server: &Url, username: &str) -> String {
+    let key = format!("{}\n{username}", server.origin().ascii_serialization());
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, key.as_bytes()))
 }
 
 #[cfg(test)]
@@ -594,23 +593,13 @@ mod tests {
     use shared::ErrorCode;
 
     #[test]
-    fn document_preview_uses_plain_text_and_preserves_unicode() {
-        assert_eq!(
-            super::snippet("## Política\n\nGuia de **férias** e `benefícios`."),
-            "Política Guia de férias e benefícios."
-        );
-        let markdown = "ã".repeat(300);
-        let preview = super::snippet(&markdown);
-        assert_eq!(preview.chars().count(), 220);
-        assert!(preview.ends_with('…'));
-    }
-
-    #[test]
     fn maps_all_server_error_codes() {
         for (code, key) in [
             (ErrorCode::InvalidCredentials, Key::InvalidCredentials),
             (ErrorCode::Unauthorized, Key::Unauthorized),
             (ErrorCode::TokenExpired, Key::SessionExpired),
+            (ErrorCode::Forbidden, Key::Forbidden),
+            (ErrorCode::Conflict, Key::Conflict),
             (ErrorCode::NotFound, Key::NotFound),
             (ErrorCode::BadRequest, Key::BadRequest),
             (ErrorCode::RateLimited, Key::RateLimited),

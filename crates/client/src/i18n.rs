@@ -72,6 +72,11 @@ translations! {
     NotFound => "Document not found.", "Documento não encontrado.";
     Forbidden => "You do not have permission for this action.", "Você não tem permissão para esta ação.";
     Conflict => "The request conflicts with current data.", "A solicitação entra em conflito com os dados atuais.";
+    AllDepartments => "All", "Todos";
+    ReloadIndex => "Reload", "Recarregar";
+    IndexReloaded => "Documents reloaded.", "Documentos recarregados.";
+    Pin => "Pin document", "Fixar documento";
+    Unpin => "Unpin document", "Desafixar documento";
     BadRequest => "The server rejected the request.", "O servidor rejeitou a solicitação.";
     RateLimited => "Too many requests. Try again in a moment.", "Muitas solicitações. Tente novamente em instantes.";
     ServerError => "The server could not complete the request.", "O servidor não conseguiu concluir a solicitação.";
