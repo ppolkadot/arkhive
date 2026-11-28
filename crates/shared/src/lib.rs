@@ -50,6 +50,24 @@ pub struct DocumentListItem {
 pub struct Document {
     pub meta: DocumentMeta,
     pub body: String,
+    #[serde(default)]
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentDraft {
+    pub title: String,
+    pub department: String,
+    pub tags: Vec<String>,
+    pub access: AccessLevel,
+    pub body: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DocumentUpdate {
+    #[serde(flatten)]
+    pub draft: DocumentDraft,
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,6 +267,7 @@ mod tests {
     #[test]
     fn document_round_trip() {
         let document = Document {
+            revision: String::new(),
             meta: DocumentMeta {
                 id: "onboarding".into(),
                 title: "Onboarding".into(),

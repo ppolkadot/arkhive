@@ -9,9 +9,9 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::de::DeserializeOwned;
 use shared::api;
 use shared::{
-    ApiError, ChangePassword, CreateUser, Document, DocumentListItem, DocumentMeta, ErrorCode,
-    HealthResponse, LoginResponse, ResetPassword, SearchResponse, SessionInfo, UpdateProfile,
-    UpdateUser, UserSummary,
+    ApiError, ChangePassword, CreateUser, Document, DocumentDraft, DocumentListItem, DocumentMeta,
+    DocumentUpdate, ErrorCode, HealthResponse, LoginResponse, ResetPassword, SearchResponse,
+    SessionInfo, UpdateProfile, UpdateUser, UserSummary,
 };
 use tokio::sync::mpsc as commands;
 use tokio::task::{AbortHandle, JoinSet};
@@ -31,6 +31,7 @@ pub enum NetError {
     ConnectionFailed,
     Timeout,
     InvalidResponse,
+    DocumentSize,
     WorkerUnavailable,
 }
 
@@ -57,12 +58,16 @@ impl NetError {
             Self::ConnectionFailed => Key::ConnectionFailed,
             Self::Timeout => Key::Timeout,
             Self::InvalidResponse => Key::InvalidResponse,
+            Self::DocumentSize => Key::DocumentSize,
             Self::WorkerUnavailable => Key::WorkerUnavailable,
         }
     }
 
     pub fn is_transport_failure(self) -> bool {
-        !matches!(self, Self::Api(_) | Self::InvalidResponse)
+        !matches!(
+            self,
+            Self::Api(_) | Self::InvalidResponse | Self::DocumentSize
+        )
     }
 
     fn ends_session(self) -> bool {
@@ -262,12 +267,40 @@ impl Api {
         read(self.client.post(self.url(api::RELOAD)).bearer_auth(token)).await
     }
 
-    pub async fn document(&self, token: &str, id: &str) -> Result<Document, NetError> {
+    fn document_url(&self, id: &str) -> Result<Url, NetError> {
         let mut url = self.url(api::DOCUMENTS);
         url.path_segments_mut()
             .map_err(|_| NetError::InvalidUrl)?
             .push(id);
-        read(self.client.get(url).bearer_auth(token)).await
+        Ok(url)
+    }
+
+    pub async fn document(&self, token: &str, id: &str) -> Result<Document, NetError> {
+        read(self.client.get(self.document_url(id)?).bearer_auth(token)).await
+    }
+
+    async fn save_document(&self, token: &str, save: DocumentSave) -> Result<Document, NetError> {
+        let (request, json) = match save {
+            DocumentSave::Create(draft) => (
+                self.client.post(self.url(api::DOCUMENTS)),
+                serde_json::to_vec(&draft),
+            ),
+            DocumentSave::Update(id, draft) => (
+                self.client.put(self.document_url(&id)?),
+                serde_json::to_vec(&draft),
+            ),
+        };
+        let json = json.map_err(|_| NetError::InvalidResponse)?;
+        if json.len() > api::MAX_DOCUMENT_REQUEST_BYTES {
+            return Err(NetError::DocumentSize);
+        }
+        read(
+            request
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json),
+        )
+        .await
     }
 
     pub async fn search(&self, token: &str, query: &str) -> Result<SearchResponse, NetError> {
@@ -322,6 +355,7 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
         },
         StatusCode::FORBIDDEN => ErrorCode::Forbidden,
         StatusCode::CONFLICT => ErrorCode::Conflict,
+        StatusCode::PAYLOAD_TOO_LARGE => return Err(NetError::DocumentSize),
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(NetError::Timeout),
         _ => match error {
@@ -382,11 +416,17 @@ pub(crate) enum Command {
     Departments,
     Reload,
     Accounts(AccountsCommand),
+    SaveDocument(DocumentSave),
     OpenDocument {
         seq: u64,
         id: String,
     },
     Health,
+}
+
+pub(crate) enum DocumentSave {
+    Create(DocumentDraft),
+    Update(String, DocumentUpdate),
 }
 
 pub(crate) enum AccountsCommand {
@@ -420,6 +460,7 @@ pub(crate) enum Event {
     Reload(Result<(), NetError>),
     Accounts(Result<AccountsReply, NetError>),
     Document(u64, Result<Document, NetError>),
+    SavedDocument(Result<Document, NetError>),
     Health(Result<(), NetError>),
     GuestAvailability(String, bool),
     SessionExpired,
@@ -433,6 +474,7 @@ impl Event {
             | Self::Departments(Err(error))
             | Self::Reload(Err(error))
             | Self::Accounts(Err(error))
+            | Self::SavedDocument(Err(error))
             | Self::Document(_, Err(error)) => error.ends_session(),
             _ => false,
         }
@@ -461,6 +503,7 @@ struct PendingRequests {
     reload: Option<AbortHandle>,
     accounts: Option<AbortHandle>,
     document: Option<AbortHandle>,
+    save: Option<AbortHandle>,
     health: Option<AbortHandle>,
 }
 
@@ -624,6 +667,7 @@ fn start_request(
         Command::Reload => &mut pending.reload,
         Command::Accounts(_) => &mut pending.accounts,
         Command::OpenDocument { .. } => &mut pending.document,
+        Command::SaveDocument(_) => &mut pending.save,
         Command::Health => &mut pending.health,
         _ => return,
     };
@@ -667,6 +711,9 @@ fn start_request(
             Command::Accounts(command) => Event::Accounts(api.manage(token, command).await),
             Command::OpenDocument { seq, id } => {
                 Event::Document(seq, api.document(token, &id).await)
+            }
+            Command::SaveDocument(save) => {
+                Event::SavedDocument(api.save_document(token, save).await)
             }
             Command::Health => Event::Health(api.health().await.map(|_| ())),
             _ => return TaskResult::Request(Event::WorkerUnavailable),

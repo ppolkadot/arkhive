@@ -278,6 +278,7 @@ mod tests {
         body: &str,
     ) -> Document {
         Document {
+            revision: String::new(),
             meta: DocumentMeta {
                 id: id.to_owned(),
                 title: title.to_owned(),

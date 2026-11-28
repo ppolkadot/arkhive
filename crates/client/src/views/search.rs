@@ -28,6 +28,7 @@ pub struct BarActions {
     pub query_changed: bool,
     pub department_changed: bool,
     pub reload: bool,
+    pub new_document: bool,
 }
 
 pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
@@ -100,6 +101,7 @@ pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     if staff {
+                        actions.new_document = ui.button(t(lang, Key::NewDocument)).clicked();
                         actions.reload = ui
                             .add_enabled(
                                 !reload_pending,

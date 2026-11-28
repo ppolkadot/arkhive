@@ -17,7 +17,7 @@ use crate::net::{
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
 use crate::theme;
 use crate::views::status::Connection;
-use crate::views::{Load, accounts, login, search, status, viewer};
+use crate::views::{Load, accounts, editor, login, search, status, viewer};
 
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
@@ -110,6 +110,7 @@ pub struct App {
     icon: Option<egui::TextureHandle>,
     user: Option<User>,
     account: Option<accounts::Dialog>,
+    editor: Option<editor::Dialog>,
     password_warning_dismissed: bool,
     connection: Connection,
     verified: bool,
@@ -199,6 +200,7 @@ impl App {
             icon,
             user: None,
             account: None,
+            editor: None,
             password_warning_dismissed: false,
             connection: Connection::Offline,
             verified: false,
@@ -246,6 +248,7 @@ impl App {
     fn end_session(&mut self, error: Option<Key>) {
         self.user = None;
         self.account = None;
+        self.editor = None;
         self.password_warning_dismissed = false;
         self.probed_server = None;
         self.username.clear();
@@ -377,10 +380,38 @@ impl App {
                     dialog.resolve(result);
                 }
             }
+            Event::SavedDocument(result) if self.user.is_some() && self.editor.is_some() => {
+                self.observe(result.as_ref().map_err(|error| *error));
+                match result {
+                    Ok(document) => {
+                        self.editor = None;
+                        self.archive.document_seq.advance();
+                        self.archive.document_id = Some(document.meta.id.clone());
+                        self.archive.reselect = Some(document.meta.id.clone());
+                        self.archive.document = Load::Ready(document);
+                        self.archive.reload_message = Some((Key::DocumentSaved, false));
+                        self.send(Command::Departments);
+                        self.fetch_results();
+                    }
+                    Err(error) => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.save_failed(error);
+                        }
+                    }
+                }
+            }
             Event::Document(seq, result)
                 if self.user.is_some() && self.archive.document_seq.accepts(seq) =>
             {
                 self.observe(result.as_ref().map_err(|error| *error));
+                if let Some(editor) = &mut self.editor
+                    && editor.reloading()
+                {
+                    editor.reload_result(&result);
+                    if result.is_err() {
+                        return;
+                    }
+                }
                 self.archive.document = match result {
                     Ok(document) => Load::Ready(document),
                     Err(error) => Load::Failed(error),
@@ -523,6 +554,10 @@ impl App {
         }
     }
 
+    fn shortcuts_available(&self) -> bool {
+        self.account.is_none() && self.editor.is_none()
+    }
+
     fn search_keys(&mut self, ctx: &Context, now: Instant) {
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)) {
             self.focus_search = true;
@@ -603,6 +638,9 @@ impl App {
                 reload_message: self.archive.reload_message,
             },
         );
+        if bar.new_document && self.editor.is_none() {
+            self.editor = Some(editor::Dialog::new(None));
+        }
         if bar.reload && self.send(Command::Reload) {
             self.archive.reload_pending = true;
             self.archive.reload_message = None;
@@ -656,11 +694,17 @@ impl App {
             &mut self.archive.markdown_cache,
             self.archive.document_seq.current(),
             pinned,
+            staff,
         );
         if let Some(id) = self.archive.document_id.clone() {
             match action {
                 viewer::Action::Retry => self.open_document(id),
                 viewer::Action::Pin => self.toggle_pin(id),
+                viewer::Action::Edit => {
+                    if let Load::Ready(document) = &self.archive.document {
+                        self.editor = Some(editor::Dialog::new(Some(document)));
+                    }
+                }
                 viewer::Action::None => {}
             }
         }
@@ -736,8 +780,16 @@ impl eframe::App for App {
             return;
         }
         let now = Instant::now();
-        if self.account.is_none() {
+        if self.shortcuts_available() {
             self.search_keys(ctx, now);
+        }
+        if ctx.input(|input| input.viewport().close_requested())
+            && self
+                .editor
+                .as_mut()
+                .is_some_and(editor::Dialog::intercept_exit)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         if self.archive.debounce.take_due(now) {
             self.fetch_results();
@@ -767,7 +819,7 @@ impl eframe::App for App {
             self.verified,
             self.user.as_ref(),
         );
-        if status.logout && self.send(Command::Logout) {
+        if status.logout && self.editor.is_none() && self.send(Command::Logout) {
             self.end_session(None);
         }
         let lang = self.preferences.lang;
@@ -791,6 +843,26 @@ impl eframe::App for App {
                     });
             }
             self.archive_ui(ui, lang);
+            if let Some(action) = self
+                .editor
+                .as_mut()
+                .and_then(|editor| editor.show(ui.ctx(), lang))
+            {
+                match action {
+                    editor::Action::Close => self.editor = None,
+                    editor::Action::Exit => {
+                        self.editor = None;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    editor::Action::Reload(id) => {
+                        let seq = self.archive.document_seq.advance();
+                        self.send(Command::OpenDocument { seq, id });
+                    }
+                    editor::Action::Save(save) => {
+                        self.send(Command::SaveDocument(save));
+                    }
+                }
+            }
             if let Some(action) = self
                 .account
                 .as_mut()
