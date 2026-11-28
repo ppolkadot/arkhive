@@ -12,6 +12,7 @@ use reqwest::{Certificate, Client, Response};
 use serde::de::DeserializeOwned;
 use server::auth::{AUDIENCE, Claims, ISSUER};
 use server::config::{EnvUser, Secrets, ServerConfig};
+use server::users::{UserRecord, hash_password};
 use shared::{LoginResponse, Role};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -22,6 +23,10 @@ pub const STAFF_USER: &str = "staff";
 pub const STAFF_PASSWORD: &str = "Staff-Passw0rd!";
 pub const VISITOR_USER: &str = "visitor";
 pub const VISITOR_PASSWORD: &str = "Visitor-Passw0rd!";
+pub const ADMIN_USER: &str = "operator";
+pub const ADMIN_PASSWORD: &str = "Operator-Passw0rd!";
+pub const EDITOR_USER: &str = "editor";
+pub const EDITOR_PASSWORD: &str = "Editor-Passw0rd!";
 pub const SECRET_WORD: &str = "zephyrcanary";
 
 pub struct Options {
@@ -60,6 +65,33 @@ pub async fn start() -> TestServer {
 }
 
 pub async fn start_with(options: Options) -> TestServer {
+    start_configured(options, true, vec![]).await
+}
+
+pub async fn start_release(allow_guest: bool) -> TestServer {
+    let records = [
+        (ADMIN_USER, ADMIN_PASSWORD, true),
+        (EDITOR_USER, EDITOR_PASSWORD, false),
+    ]
+    .into_iter()
+    .map(|(username, password, admin)| UserRecord {
+        username: username.to_owned(),
+        display_name: username.to_owned(),
+        role: Role::Staff,
+        admin,
+        disabled: false,
+        session_epoch: 0,
+        password_hash: hash_password(password).unwrap(),
+    })
+    .collect();
+    start_configured(Options::default(), allow_guest, records).await
+}
+
+async fn start_configured(
+    options: Options,
+    allow_guest: bool,
+    records: Vec<UserRecord>,
+) -> TestServer {
     install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca().unwrap();
@@ -74,7 +106,7 @@ pub async fn start_with(options: Options) -> TestServer {
     write_documents(&documents_dir);
 
     let users_path = dir.path().join("users.json");
-    fs::write(&users_path, "[]").unwrap();
+    fs::write(&users_path, serde_json::to_vec(&records).unwrap()).unwrap();
 
     let config = ServerConfig {
         host: "127.0.0.1".to_owned(),
@@ -85,7 +117,7 @@ pub async fn start_with(options: Options) -> TestServer {
         users_path,
         token_ttl_minutes: 60,
         login_attempts_per_minute: options.login_attempts,
-        allow_guest: true,
+        allow_guest,
     };
     let mut env_users = vec![env_user(
         VISITOR_USER,

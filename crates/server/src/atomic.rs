@@ -39,3 +39,43 @@ pub fn commit(mut temp: NamedTempFile, path: &Path, replace: bool) -> io::Result
     }
     unreachable!()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_exclusive_commit_preserves_old_bytes_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing");
+        std::fs::write(&path, b"previous").unwrap();
+        let temp = stage(&path, b"replacement").unwrap();
+        let staging = temp.path().to_owned();
+        assert_eq!(
+            commit(temp, &path, false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert!(!staging.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_replace_keeps_old_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked");
+        std::fs::write(&path, b"previous").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let temp = stage(&path, b"replacement").unwrap();
+        let staging = temp.path().to_owned();
+        assert!(commit(temp, &path, true).is_err());
+        drop(reader);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert!(!staging.exists());
+    }
+}

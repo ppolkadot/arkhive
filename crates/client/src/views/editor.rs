@@ -330,3 +330,22 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, limit: usize) {
     )
     .labelled_by(label.id);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dirty_editor_asks_before_leaving_and_recovers_from_conflict() {
+        let mut editor = Dialog::new(None);
+        assert!(!editor.intercept_exit());
+        editor.fields.title = "Draft".into();
+        assert!(editor.intercept_exit());
+        assert!(matches!(editor.discard, Some(Discard::Exit)));
+        editor.target = Some(("draft".into(), "old-revision".into()));
+        editor.save_failed(NetError::Api(ErrorCode::Conflict));
+        assert!(editor.conflict);
+        assert!(editor.dirty());
+        assert_eq!(editor.fields.title, "Draft");
+    }
+}

@@ -108,6 +108,7 @@ impl DocumentStore {
             index.put(document.clone(), path.clone());
             let temp =
                 atomic::stage(&path, text.as_bytes()).map_err(|error| file_error(&path, error))?;
+            require_current_staff(&users, &actor)?;
             atomic::commit(temp, &path, replace).map_err(|error| file_error(&path, error))?;
             store.publish(index);
             Ok(document)

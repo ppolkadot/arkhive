@@ -462,7 +462,7 @@ pub(crate) enum Event {
     Document(u64, Result<Document, NetError>),
     SavedDocument(Result<Document, NetError>),
     Health(Result<(), NetError>),
-    GuestAvailability(String, bool),
+    GuestAvailability(String, Option<bool>),
     SessionExpired,
     WorkerUnavailable,
 }
@@ -571,8 +571,8 @@ async fn run(
                         let ca = ca.clone();
                         probe = Some(tasks.spawn(async move {
                             let allow_guest = match Api::new(&server, &ca) {
-                                Ok(api) => api.health().await.map_or(true, |health| health.allow_guest),
-                                Err(_) => true,
+                                Ok(api) => api.health().await.ok().map(|health| health.allow_guest),
+                                Err(_) => None,
                             };
                             TaskResult::Request(Event::GuestAvailability(server, allow_guest))
                         }));
@@ -732,6 +732,34 @@ mod tests {
     use crate::i18n::Key;
     use crate::net::NetError;
     use shared::ErrorCode;
+
+    #[test]
+    fn forbidden_and_conflict_keep_the_session() {
+        for code in [
+            ErrorCode::Forbidden,
+            ErrorCode::Conflict,
+            ErrorCode::InvalidCredentials,
+        ] {
+            let event = super::Event::Reload(Err(NetError::Api(code)));
+            assert!(!event.ends_session());
+        }
+        for code in [ErrorCode::Unauthorized, ErrorCode::TokenExpired] {
+            let event = super::Event::Reload(Err(NetError::Api(code)));
+            assert!(event.ends_session());
+        }
+    }
+
+    #[test]
+    fn pin_scope_combines_the_canonical_origin_and_username() {
+        let a = super::Api::server_url("https://LOCALHOST:443").unwrap();
+        let b = super::Api::server_url("https://localhost/").unwrap();
+        let other = super::Api::server_url("https://localhost:8443").unwrap();
+        let scope = super::pin_scope(&a, "staff");
+        assert_eq!(scope, super::pin_scope(&b, "staff"));
+        assert_ne!(scope, super::pin_scope(&b, "visitor"));
+        assert_ne!(scope, super::pin_scope(&other, "staff"));
+        assert!(!scope.contains("staff"));
+    }
 
     #[test]
     fn maps_all_server_error_codes() {
