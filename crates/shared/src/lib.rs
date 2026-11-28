@@ -105,7 +105,59 @@ pub struct SessionInfo {
     pub username: String,
     pub display_name: String,
     pub role: Role,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub managed_by_env: bool,
+    #[serde(default)]
+    pub default_password: bool,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    pub admin: bool,
+    pub disabled: bool,
+    pub managed_by_env: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CreateUser {
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub admin: bool,
+    pub password: zeroize::Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUser {
+    pub display_name: Option<String>,
+    pub role: Option<Role>,
+    pub admin: Option<bool>,
+    pub disabled: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProfile {
+    pub display_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ResetPassword {
+    pub password: zeroize::Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChangePassword {
+    pub current: zeroize::Zeroizing<String>,
+    pub new: zeroize::Zeroizing<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

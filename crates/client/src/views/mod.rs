@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod login;
 pub mod search;
 pub mod status;

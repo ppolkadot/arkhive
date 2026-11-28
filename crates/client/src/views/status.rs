@@ -13,13 +13,20 @@ pub enum Connection {
     Online,
 }
 
+#[derive(Default)]
+pub struct Actions {
+    pub logout: bool,
+    pub profile: bool,
+    pub admin: bool,
+}
+
 pub fn show(
     ui: &mut Ui,
     lang: &mut Lang,
     connection: Connection,
     verified: bool,
     user: Option<&User>,
-) -> bool {
+) -> Actions {
     egui::Panel::bottom("status")
         .resizable(false)
         .frame(
@@ -29,6 +36,7 @@ pub fn show(
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                let mut actions = Actions::default();
                 let (key, color) = match connection {
                     Connection::Offline => (Key::Offline, theme::MUTED),
                     Connection::Connecting => (Key::Connecting, theme::ACCENT),
@@ -47,24 +55,41 @@ pub fn show(
 
                 if let Some(user) = user {
                     ui.add_space(4.0);
-                    let role = match user.role {
+                    let role = match user.info.role {
                         Role::Guest => Key::Guest,
                         Role::Staff => Key::Staff,
                     };
                     let role = t(*lang, role);
                     theme::chip(ui, role, theme::TEXT);
-                    let name = account_name(*lang, user.role, &user.display_name);
-                    if name != role {
+                    let info = &user.info;
+                    let name = if matches!(info.username.as_str(), "guest" | "staff" | "visitor") {
+                        account_name(*lang, info.role, &info.display_name)
+                    } else {
+                        &info.display_name
+                    };
+                    if info.username != "guest" && !info.managed_by_env {
+                        let profile = ui.add_sized(
+                            [110.0, 20.0],
+                            egui::Button::new(RichText::new(name).size(12.0)).truncate(),
+                        );
+                        actions.profile = profile.on_hover_text(t(*lang, Key::Profile)).clicked();
+                    } else if name != role {
                         ui.add_sized(
-                            egui::vec2(108.0, 20.0),
+                            [108.0, 20.0],
                             egui::Label::new(RichText::new(name).size(12.0)).truncate(),
                         )
                         .on_hover_text(name);
                     }
+                    if info.admin {
+                        actions.admin = ui
+                            .button(t(*lang, Key::Admin))
+                            .on_hover_text(t(*lang, Key::Users))
+                            .clicked();
+                    }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let logout = user.is_some() && ui.button(t(*lang, Key::SignOut)).clicked();
+                    actions.logout = user.is_some() && ui.button(t(*lang, Key::SignOut)).clicked();
                     if user.is_some() {
                         ui.separator();
                     }
@@ -80,9 +105,8 @@ pub fn show(
                     {
                         *lang = Lang::En;
                     }
-                    logout
-                })
-                .inner
+                });
+                actions
             })
             .inner
         })

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -10,20 +11,32 @@ struct Window {
     count: u32,
 }
 
-struct Entries {
-    windows: HashMap<IpAddr, Window>,
+struct Entries<K> {
+    windows: HashMap<K, Window>,
     last_prune: Instant,
 }
 
-pub struct RateLimiter {
+pub struct RateLimiter<K = IpAddr> {
     limit: u32,
     window: Duration,
-    entries: Mutex<Entries>,
+    entries: Mutex<Entries<K>>,
+    normalize: fn(K) -> K,
 }
 
-impl RateLimiter {
-    pub fn new(limit: u32, window: Duration) -> RateLimiter {
-        RateLimiter {
+impl RateLimiter<IpAddr> {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        Self::with_key(limit, window, |ip| ip.to_canonical())
+    }
+
+    pub fn for_accounts(&self) -> RateLimiter<String> {
+        RateLimiter::with_key(self.limit, self.window, std::convert::identity)
+    }
+}
+
+impl<K: Eq + Hash> RateLimiter<K> {
+    fn with_key(limit: u32, window: Duration, normalize: fn(K) -> K) -> Self {
+        Self {
+            normalize,
             limit,
             window,
             entries: Mutex::new(Entries {
@@ -33,12 +46,12 @@ impl RateLimiter {
         }
     }
 
-    pub fn check(&self, ip: IpAddr) -> Result<(), u64> {
-        self.check_at(ip, Instant::now())
+    pub fn check(&self, key: K) -> Result<(), u64> {
+        self.check_at(key, Instant::now())
     }
 
-    pub fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
-        let key = ip.to_canonical();
+    pub fn check_at(&self, key: K, now: Instant) -> Result<(), u64> {
+        let key = (self.normalize)(key);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
 
         if now.saturating_duration_since(entries.last_prune) >= self.window {

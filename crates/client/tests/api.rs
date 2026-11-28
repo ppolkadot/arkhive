@@ -69,6 +69,7 @@ impl Fixture {
             env_users: vec![EnvUser {
                 username: STAFF.into(),
                 password: Zeroizing::new(PASSWORD.into()),
+                admin: false,
                 role: Role::Staff,
                 display_name: "Staff Tester".into(),
             }],

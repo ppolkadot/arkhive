@@ -27,6 +27,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strsim.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tower-http.workspace = true
@@ -39,7 +40,6 @@ zeroize.workspace = true
 [dev-dependencies]
 certgen.workspace = true
 reqwest.workspace = true
-tempfile.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies.tokio]

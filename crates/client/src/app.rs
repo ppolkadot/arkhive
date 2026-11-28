@@ -11,11 +11,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{ClientConfig, ConfigError};
 use crate::i18n::{Key, Lang, t};
-use crate::net::{Command, Event, NetError, ResultRow, User, Worker};
+use crate::net::{
+    AccountsCommand, AccountsReply, Command, Event, NetError, ResultRow, User, Worker,
+};
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
 use crate::theme;
 use crate::views::status::Connection;
-use crate::views::{Load, login, search, status, viewer};
+use crate::views::{Load, accounts, login, search, status, viewer};
 
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
@@ -107,6 +109,8 @@ pub struct App {
     focus_search: bool,
     icon: Option<egui::TextureHandle>,
     user: Option<User>,
+    account: Option<accounts::Dialog>,
+    password_warning_dismissed: bool,
     connection: Connection,
     verified: bool,
     next_health: Option<Instant>,
@@ -194,6 +198,8 @@ impl App {
             focus_search: false,
             icon,
             user: None,
+            account: None,
+            password_warning_dismissed: false,
             connection: Connection::Offline,
             verified: false,
             next_health: None,
@@ -239,6 +245,8 @@ impl App {
 
     fn end_session(&mut self, error: Option<Key>) {
         self.user = None;
+        self.account = None;
+        self.password_warning_dismissed = false;
         self.probed_server = None;
         self.username.clear();
         self.password.zeroize();
@@ -335,6 +343,39 @@ impl App {
                     }
                     Err(error) => (error.key(), true),
                 });
+            }
+            Event::Accounts(result) if self.user.is_some() => {
+                if let Some(user) = &mut self.user {
+                    match &result {
+                        Ok(AccountsReply::Profile(info)) => user.info = info.clone(),
+                        Ok(AccountsReply::User(entry)) if entry.username == user.info.username => {
+                            user.info.display_name.clone_from(&entry.display_name);
+                            user.info.role = entry.role;
+                            user.info.admin = entry.admin;
+                            if entry.disabled {
+                                self.send(Command::Logout);
+                                self.end_session(Some(Key::SessionExpired));
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(result, Ok(AccountsReply::PasswordChanged))
+                    || matches!(self.archive.results, Load::Loading)
+                {
+                    self.send(Command::Departments);
+                    self.fetch_results();
+                    if matches!(self.archive.document, Load::Loading)
+                        && let Some(id) = self.archive.document_id.clone()
+                    {
+                        self.archive.document = Load::Empty;
+                        self.open_document(id);
+                    }
+                }
+                if let Some(dialog) = &mut self.account {
+                    dialog.resolve(result);
+                }
             }
             Event::Document(seq, result)
                 if self.user.is_some() && self.archive.document_seq.accepts(seq) =>
@@ -548,7 +589,7 @@ impl App {
         let staff = self
             .user
             .as_ref()
-            .is_some_and(|user| user.role == shared::Role::Staff);
+            .is_some_and(|user| user.info.role == shared::Role::Staff);
         let bar = search::bar(
             ui,
             lang,
@@ -686,12 +727,18 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let had_account_dialog = self.account.is_some();
         self.receive();
+        if had_account_dialog && self.account.is_none() {
+            accounts::clear_password_history(ctx);
+        }
         if self.user.is_none() {
             return;
         }
         let now = Instant::now();
-        self.search_keys(ctx, now);
+        if self.account.is_none() {
+            self.search_keys(ctx, now);
+        }
         if self.archive.debounce.take_due(now) {
             self.fetch_results();
         }
@@ -713,19 +760,49 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let logout = status::show(
+        let status = status::show(
             ui,
             &mut self.preferences.lang,
             self.connection,
             self.verified,
             self.user.as_ref(),
         );
-        if logout && self.send(Command::Logout) {
+        if status.logout && self.send(Command::Logout) {
             self.end_session(None);
         }
         let lang = self.preferences.lang;
-        if self.user.is_some() {
+        if let Some(user) = &self.user {
+            if status.profile {
+                self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
+            }
+            if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
+                self.account = Some(accounts::Dialog::users());
+            }
+            if should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed) {
+                egui::Panel::top("default-password")
+                    .resizable(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(t(lang, Key::DefaultPassword));
+                            if ui.small_button(t(lang, Key::Dismiss)).clicked() {
+                                self.password_warning_dismissed = true;
+                            }
+                        });
+                    });
+            }
             self.archive_ui(ui, lang);
+            if let Some(action) = self
+                .account
+                .as_mut()
+                .and_then(|dialog| dialog.show(ui.ctx(), lang))
+            {
+                match action {
+                    accounts::Action::Close => self.account = None,
+                    accounts::Action::Send(command) => {
+                        self.send(Command::Accounts(command));
+                    }
+                }
+            }
         } else {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(theme::BG))
@@ -742,6 +819,10 @@ impl eframe::App for App {
     fn persist_egui_memory(&self) -> bool {
         false
     }
+}
+
+fn should_show_password_warning(user: Option<&User>, dismissed: bool) -> bool {
+    !dismissed && user.is_some_and(|user| user.info.admin && user.info.default_password)
 }
 
 #[cfg(test)]

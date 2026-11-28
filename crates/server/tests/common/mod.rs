@@ -143,6 +143,7 @@ fn env_user(username: &str, password: &str, role: Role, display_name: &str) -> E
     EnvUser {
         username: username.to_owned(),
         password: Zeroizing::new(password.to_owned()),
+        admin: false,
         role,
         display_name: display_name.to_owned(),
     }
