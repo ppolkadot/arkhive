@@ -11,7 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{ClientConfig, ConfigError};
 use crate::i18n::{Key, Lang, t};
-use crate::net::{Api, Command, Event, NetError, ResultRow, User, Worker};
+use crate::net::{Command, Event, NetError, ResultRow, User, Worker};
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
 use crate::theme;
 use crate::views::status::Connection;
@@ -23,9 +23,23 @@ const PREVIEW_BATCH_SIZE: usize = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
-    server_url: String,
-    username: String,
     lang: Lang,
+}
+
+fn startup_settings(
+    config: Option<&ClientConfig>,
+    storage: Option<&dyn eframe::Storage>,
+    system_lang: Lang,
+) -> (String, Preferences) {
+    let server = config.map_or_else(String::new, |config| config.server_url.clone());
+    let preferences =
+        storage.and_then(|storage| eframe::get_value::<Preferences>(storage, PREFERENCES));
+    let lang = config
+        .and_then(|config| config.locale.as_deref())
+        .map(|locale| Lang::from_locale(Some(locale)))
+        .or_else(|| preferences.map(|preferences| preferences.lang))
+        .unwrap_or(system_lang);
+    (server, Preferences { lang })
 }
 
 struct Archive {
@@ -68,7 +82,9 @@ pub struct App {
     ca_path: PathBuf,
     preferences: Preferences,
     server: String,
+    username: String,
     password: Zeroizing<String>,
+    allow_guest_button: bool,
     login_error: Option<Key>,
     login_pending: bool,
     focus_login: bool,
@@ -136,23 +152,10 @@ impl App {
         let ca_path = config
             .as_ref()
             .map_or_else(PathBuf::new, |config| config.ca_path.clone());
-        let defaults = Preferences {
-            server_url: String::new(),
-            username: String::new(),
-            lang,
-        };
-        let mut preferences: Preferences = context
-            .storage
-            .and_then(|storage| eframe::get_value(storage, PREFERENCES))
-            .unwrap_or(defaults);
-        let server = if Api::server_url(&preferences.server_url).is_ok() {
-            preferences.server_url.clone()
-        } else {
-            preferences.server_url.clear();
-            config
-                .as_ref()
-                .map_or_else(String::new, |config| config.server_url.clone())
-        };
+        let (server, preferences) = startup_settings(config.as_ref(), context.storage, lang);
+        let allow_guest_button = config
+            .as_ref()
+            .is_none_or(|config| config.allow_guest_button);
         let worker =
             config.and_then(|_| Worker::start(ca_path.clone(), context.egui_ctx.clone()).ok());
         let login_error =
@@ -163,7 +166,9 @@ impl App {
             ca_path,
             server,
             preferences,
+            username: String::new(),
             password: Zeroizing::new(String::new()),
+            allow_guest_button,
             login_error,
             login_pending: false,
             focus_login: true,
@@ -194,9 +199,9 @@ impl App {
     fn submit(&mut self, action: login::Submit, ctx: &Context) {
         let server = self.server.trim().to_owned();
         let command = match action {
-            login::Submit::Staff => Command::Login {
+            login::Submit::SignIn => Command::Login {
                 server,
-                username: self.preferences.username.trim().to_owned(),
+                username: self.username.trim().to_owned(),
                 password: Zeroizing::new(std::mem::take(&mut *self.password)),
             },
             login::Submit::Guest => {
@@ -215,6 +220,7 @@ impl App {
 
     fn end_session(&mut self, error: Option<Key>) {
         self.user = None;
+        self.username.clear();
         self.password.zeroize();
         self.connection = Connection::Offline;
         self.verified = false;
@@ -536,18 +542,16 @@ impl App {
             lang,
             login::View {
                 server: &mut self.server,
-                username: &mut self.preferences.username,
+                username: &mut self.username,
                 password: &mut self.password,
                 error,
                 pending: self.login_pending,
                 enabled: self.worker.is_some(),
+                allow_guest_button: self.allow_guest_button,
                 focus: std::mem::take(&mut self.focus_login),
                 icon: self.icon.as_ref(),
             },
         );
-        if let Ok(url) = Api::server_url(&self.server) {
-            self.preferences.server_url = url.as_str().trim_end_matches('/').to_owned();
-        }
         if let Some(action) = action {
             self.submit(action, ui.ctx());
         }
@@ -611,5 +615,57 @@ impl eframe::App for App {
 
     fn persist_egui_memory(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::Storage;
+
+    struct PreferencesStorage(Option<String>);
+
+    impl Storage for PreferencesStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            assert_eq!(key, PREFERENCES);
+            self.0.clone()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            assert_eq!(key, PREFERENCES);
+            self.0 = Some(value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            assert_eq!(key, PREFERENCES);
+            self.0 = None;
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn config_wins_over_legacy_preferences_and_only_language_is_saved() {
+        let mut storage = PreferencesStorage(Some(
+            r#"(server_url:"https://old:8443",username:"previous",lang:En)"#.to_owned(),
+        ));
+        let mut config = ClientConfig {
+            server_url: "https://configured:8443".into(),
+            ca_path: PathBuf::new(),
+            locale: Some("pt-BR".into()),
+            allow_guest_button: true,
+        };
+        let (server, preferences) = startup_settings(Some(&config), Some(&storage), Lang::En);
+        assert_eq!(server, config.server_url);
+        assert_eq!(preferences.lang, Lang::Pt);
+        config.locale = None;
+        let (_, saved) = startup_settings(Some(&config), Some(&storage), Lang::Pt);
+        assert_eq!(saved.lang, Lang::En);
+
+        eframe::set_value(&mut storage, PREFERENCES, &preferences);
+        assert_eq!(
+            storage.get_string(PREFERENCES).as_deref(),
+            Some("(lang:Pt)")
+        );
     }
 }
