@@ -148,7 +148,7 @@ async fn unparsable_limit_is_a_bad_request() {
 async fn snippets_contain_the_match_and_stay_short() {
     let server = start().await;
     let response = staff_search(&server, "reimbursement").await;
-    assert_eq!(ids(&response), ["expense-reports"]);
+    assert_eq!(ids(&response), ["expense-claims"]);
     let snippet = &response.hits[0].snippet;
     assert!(snippet.contains("reimbursement"), "{snippet}");
     assert!(

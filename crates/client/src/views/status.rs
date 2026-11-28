@@ -1,7 +1,7 @@
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Ui};
 use shared::Role;
 
-use crate::i18n::{Key, Lang, t};
+use crate::i18n::{Key, Lang, account_name, t};
 use crate::net::User;
 use crate::theme;
 
@@ -52,13 +52,7 @@ pub fn show(
                         Role::Staff => Key::Staff,
                     };
                     theme::chip(ui, t(*lang, role), theme::TEXT);
-                    let name = if user.role == Role::Guest
-                        && user.display_name == t(Lang::En, Key::Guest)
-                    {
-                        t(*lang, Key::Guest)
-                    } else {
-                        &user.display_name
-                    };
+                    let name = account_name(*lang, user.role, &user.display_name);
                     ui.add_sized(
                         egui::vec2(108.0, 20.0),
                         egui::Label::new(RichText::new(name).size(12.0)).truncate(),

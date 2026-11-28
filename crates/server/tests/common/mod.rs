@@ -269,14 +269,14 @@ fn write_documents(dir: &Path) {
                 .to_owned(),
         },
         Fixture {
-            id: "expense-reports".into(),
-            title: "Expense Reports",
+            id: "expense-claims".into(),
+            title: "Expense Claims",
             department: "Finance",
             tags: &["expenses"],
             access: "public",
             updated: "2025-12-01",
             body: format!(
-                "# Expense Reports\n\n**Submit** every receipt within thirty days.\n\n{}Your reimbursement arrives with the next payroll run.\n\n{}",
+                "# Expense Claims\n\n**Submit** every receipt within thirty days.\n\n{}Your reimbursement arrives with the next payroll run.\n\n{}",
                 "Keep digital copies of all documents for the audit trail. ".repeat(6),
                 "Questions go to the finance desk. ".repeat(6),
             ),
