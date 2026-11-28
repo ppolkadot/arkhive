@@ -85,6 +85,9 @@ pub struct App {
     username: String,
     password: Zeroizing<String>,
     allow_guest_button: bool,
+    guest_availability: Option<(String, bool)>,
+    probed_server: Option<String>,
+    probe_due: Option<Instant>,
     login_error: Option<Key>,
     login_pending: bool,
     focus_login: bool,
@@ -169,6 +172,9 @@ impl App {
             username: String::new(),
             password: Zeroizing::new(String::new()),
             allow_guest_button,
+            guest_availability: None,
+            probed_server: None,
+            probe_due: None,
             login_error,
             login_pending: false,
             focus_login: true,
@@ -220,6 +226,7 @@ impl App {
 
     fn end_session(&mut self, error: Option<Key>) {
         self.user = None;
+        self.probed_server = None;
         self.username.clear();
         self.password.zeroize();
         self.connection = Connection::Offline;
@@ -305,6 +312,9 @@ impl App {
                     Ok(document) => Load::Ready(document),
                     Err(error) => Load::Failed(error),
                 };
+            }
+            Event::GuestAvailability(server, allowed) if server == self.server.trim() => {
+                self.guest_availability = Some((server, allowed));
             }
             Event::Health(result) if self.user.is_some() => self.observe(result),
             Event::SessionExpired if self.user.is_some() => {
@@ -527,6 +537,28 @@ impl App {
         }
     }
 
+    fn probe_guest(&mut self, ctx: &Context) {
+        if !self.allow_guest_button || self.worker.is_none() {
+            return;
+        }
+        let server = self.server.trim();
+        let now = Instant::now();
+        if self.probed_server.as_deref() != Some(server) {
+            self.probed_server = Some(server.to_owned());
+            self.probe_due = Some(now + Duration::from_millis(250));
+        }
+        if let Some(due) = self.probe_due {
+            if now >= due {
+                self.probe_due = None;
+                self.send(Command::Probe {
+                    server: server.to_owned(),
+                });
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+    }
+
     fn login_ui(&mut self, ui: &mut Ui, lang: Lang) {
         let error = if let Some(config) = &self.config_error {
             Some((config.key(), Some(config.path())))
@@ -537,6 +569,11 @@ impl App {
                 (key, path)
             })
         };
+        let allow_guest_button = self.allow_guest_button
+            && self
+                .guest_availability
+                .as_ref()
+                .is_none_or(|(server, allowed)| server != self.server.trim() || *allowed);
         let action = login::show(
             ui.ctx(),
             lang,
@@ -547,7 +584,7 @@ impl App {
                 error,
                 pending: self.login_pending,
                 enabled: self.worker.is_some(),
-                allow_guest_button: self.allow_guest_button,
+                allow_guest_button,
                 focus: std::mem::take(&mut self.focus_login),
                 icon: self.icon.as_ref(),
             },
@@ -555,6 +592,7 @@ impl App {
         if let Some(action) = action {
             self.submit(action, ui.ctx());
         }
+        self.probe_guest(ui.ctx());
     }
 }
 

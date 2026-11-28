@@ -104,11 +104,15 @@ pub struct SessionInfo {
 pub struct HealthResponse {
     pub status: String,
     pub version: String,
+    #[serde(default = "guest_allowed_by_default")]
+    pub allow_guest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    Forbidden,
+    Conflict,
     InvalidCredentials,
     Unauthorized,
     TokenExpired,
@@ -122,6 +126,10 @@ pub enum ErrorCode {
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+}
+
+fn guest_allowed_by_default() -> bool {
+    true
 }
 
 #[cfg(test)]

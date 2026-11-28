@@ -46,6 +46,10 @@ pub struct UserRecord {
     pub display_name: String,
     pub role: Role,
     pub password_hash: String,
+    #[serde(default)]
+    pub session_epoch: u64,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +57,8 @@ pub struct User {
     pub username: String,
     pub display_name: String,
     pub role: Role,
+    pub session_epoch: u64,
+    pub disabled: bool,
 }
 
 struct StoredUser {
@@ -114,6 +120,8 @@ impl UserStore {
                 record.display_name,
                 record.role,
                 record.password_hash,
+                record.session_epoch,
+                record.disabled,
             )?;
         }
         for env_user in env_users {
@@ -124,6 +132,8 @@ impl UserStore {
                 env_user.display_name,
                 env_user.role,
                 password_hash,
+                0,
+                false,
             )?;
         }
         Ok(UserStore { users })
@@ -150,7 +160,7 @@ impl UserStore {
             .verify_password(password.as_bytes(), hash)
             .is_ok();
         match stored {
-            Some(stored) if verified => Some(stored.user.clone()),
+            Some(stored) if verified && !stored.user.disabled => Some(stored.user.clone()),
             _ => None,
         }
     }
@@ -162,6 +172,8 @@ fn insert(
     display_name: String,
     role: Role,
     password_hash: String,
+    session_epoch: u64,
+    disabled: bool,
 ) -> Result<(), UsersError> {
     let username = normalize_username(username);
     if username.is_empty() {
@@ -177,6 +189,8 @@ fn insert(
         username: username.clone(),
         display_name,
         role,
+        session_epoch,
+        disabled,
     };
     users.insert(
         username,
@@ -200,6 +214,8 @@ mod tests {
             display_name: format!("{username} display"),
             role,
             password_hash: hash_password(password).unwrap(),
+            session_epoch: 0,
+            disabled: false,
         }
     }
 

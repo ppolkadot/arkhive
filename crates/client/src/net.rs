@@ -42,6 +42,8 @@ impl NetError {
                 ErrorCode::Unauthorized => Key::Unauthorized,
                 ErrorCode::TokenExpired => Key::SessionExpired,
                 ErrorCode::NotFound => Key::NotFound,
+                ErrorCode::Forbidden => Key::Forbidden,
+                ErrorCode::Conflict => Key::Conflict,
                 ErrorCode::BadRequest => Key::BadRequest,
                 ErrorCode::RateLimited => Key::RateLimited,
                 ErrorCode::Internal => Key::ServerError,
@@ -211,6 +213,8 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
             }
             _ => ErrorCode::Unauthorized,
         },
+        StatusCode::FORBIDDEN => ErrorCode::Forbidden,
+        StatusCode::CONFLICT => ErrorCode::Conflict,
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(NetError::Timeout),
         _ => match error {
@@ -255,6 +259,9 @@ pub(crate) enum Command {
     Guest {
         server: String,
     },
+    Probe {
+        server: String,
+    },
     Logout,
     Search {
         seq: u64,
@@ -286,6 +293,7 @@ pub(crate) enum Event {
     Previews(u64, Result<Vec<(usize, String)>, NetError>),
     Document(u64, Result<Document, NetError>),
     Health(Result<(), NetError>),
+    GuestAvailability(String, bool),
     SessionExpired,
     WorkerUnavailable,
 }
@@ -364,6 +372,7 @@ async fn run(
     let mut session = None;
     let mut tasks = JoinSet::new();
     let mut pending = PendingRequests::default();
+    let mut probe: Option<AbortHandle> = None;
     loop {
         tokio::select! {
             command = commands.recv() => {
@@ -380,6 +389,17 @@ async fn run(
                         tasks.spawn(async move {
                             TaskResult::Login(authenticate(server, ca, None).await)
                         });
+                    }
+                    Command::Probe { server } => {
+                        if let Some(task) = probe.take() { task.abort(); }
+                        let ca = ca.clone();
+                        probe = Some(tasks.spawn(async move {
+                            let allow_guest = match Api::new(&server, &ca) {
+                                Ok(api) => api.health().await.map_or(true, |health| health.allow_guest),
+                                Err(_) => true,
+                            };
+                            TaskResult::Request(Event::GuestAvailability(server, allow_guest))
+                        }));
                     }
                     Command::Logout => {
                         tasks = JoinSet::new();

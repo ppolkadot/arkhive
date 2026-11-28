@@ -57,6 +57,12 @@ pub struct ServerConfig {
     pub users_path: PathBuf,
     pub token_ttl_minutes: u32,
     pub login_attempts_per_minute: u32,
+    #[serde(default = "guest_allowed_by_default")]
+    pub allow_guest: bool,
+}
+
+fn guest_allowed_by_default() -> bool {
+    true
 }
 
 impl Config {

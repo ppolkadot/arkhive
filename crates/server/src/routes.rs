@@ -15,6 +15,7 @@ use shared::{
     Document, DocumentMeta, HealthResponse, LoginRequest, LoginResponse, Role, SearchResponse,
     SessionInfo,
 };
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::AppState;
 use crate::auth::AuthUser;
@@ -57,6 +58,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route(&format!("{DOCUMENTS}/{{id}}"), get(get_document))
         .route(SEARCH, get(search_documents))
         .merge(limited)
+        .layer(RequestBodyLimitLayer::new(crate::MAX_BODY_BYTES))
 }
 
 pub async fn not_found() -> AppError {
@@ -80,10 +82,11 @@ async fn limit_auth_attempts(
     Ok(next.run(request).await)
 }
 
-async fn health() -> Json<HealthResponse> {
+async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        allow_guest: state.allow_guest,
     })
 }
 
@@ -99,7 +102,9 @@ async fn login(
     .map_err(|error| AppError::internal(format!("login task failed: {error}")))?
     .ok_or(AppError::InvalidCredentials)?;
 
-    let issued = state.tokens.issue(&user.username, user.role)?;
+    let issued = state
+        .tokens
+        .issue(&user.username, user.role, user.session_epoch)?;
     Ok(Json(LoginResponse {
         token: issued.token,
         role: user.role,
@@ -109,7 +114,10 @@ async fn login(
 }
 
 async fn guest(State(state): State<AppState>) -> Result<Json<LoginResponse>, AppError> {
-    let issued = state.tokens.issue(GUEST_USERNAME, Role::Guest)?;
+    if !state.allow_guest {
+        return Err(AppError::Forbidden);
+    }
+    let issued = state.tokens.issue(GUEST_USERNAME, Role::Guest, 0)?;
     Ok(Json(LoginResponse {
         token: issued.token,
         role: Role::Guest,
