@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn good_ids_are_accepted() {
-        for id in ["a", "a1", "leave-policy", "2026-q1-report", "x-1-y-2"] {
+        for id in ["a", "a1", "leave-policy", "2026-q1-stock", "x-1-y-2"] {
             let meta = META.replace("leave-policy", id);
             assert!(parse_document(&doc_text(&meta, "x")).is_ok(), "{id:?}");
         }

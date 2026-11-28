@@ -486,4 +486,20 @@ mod tests {
         assert_eq!(response.hits[0].snippet, "the quick brown fox");
         assert_eq!(response.query, "fox");
     }
+
+    #[test]
+    fn bundled_documents_are_searchable_and_follow_role_visibility() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/documents");
+        let index = Index::load_dir(&dir).unwrap();
+        assert_eq!(index.visible(Role::Staff).count(), 18);
+        assert_eq!(index.visible(Role::Guest).count(), 12);
+        let public = search(&index, Role::Guest, "política de férias", 10);
+        assert_eq!(public.hits[0].meta.id, "politica-de-ferias");
+        let private = search(&index, Role::Staff, "revisão de faixas salariais", 10);
+        assert_eq!(private.hits[0].meta.id, "faixas-salariais");
+        assert_eq!(
+            search(&index, Role::Guest, "revisão de faixas salariais", 10).total,
+            0
+        );
+    }
 }
