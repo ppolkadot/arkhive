@@ -338,6 +338,33 @@ mod tests {
     }
 
     #[test]
+    fn env_users_keep_display_names_with_spaces() {
+        let file = "ARKHIVE_USERS='a:p$1:staff:Shift Lead;b:q:guest:Front Desk'";
+        let pairs: Vec<(String, String)> = dotenvy::from_read_iter(file.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let secrets = Secrets::parse(Some(HEX_SECRET), Some(&pairs[0].1)).unwrap();
+        let users: Vec<_> = secrets
+            .env_users
+            .iter()
+            .map(|user| {
+                (
+                    user.password.as_str(),
+                    user.role,
+                    user.display_name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [
+                ("p$1", Role::Staff, "Shift Lead"),
+                ("q", Role::Guest, "Front Desk")
+            ]
+        );
+    }
+
+    #[test]
     fn missing_config_file_points_to_example() {
         let error = Config::load(Path::new("definitely-missing-config.json"))
             .err()
@@ -359,16 +386,16 @@ mod tests {
         ];
         let absolute = dir.path().join("external");
         for keep_absolute in [false, true] {
-            let expected = paths.map(|(key, relative)| {
-                let full = dir.path().join(relative);
+            for (key, relative) in paths {
                 let value = if keep_absolute {
                     absolute.join(relative)
                 } else {
                     PathBuf::from(relative)
                 };
                 config["server"][key] = serde_json::json!(value);
-                if keep_absolute { value } else { full }
-            });
+            }
+            let base = if keep_absolute { &absolute } else { dir.path() };
+            let expected = paths.map(|(_, relative)| base.join(relative));
             fs::write(&path, config.to_string()).unwrap();
             let config = Config::load(&path).unwrap().server;
             assert_eq!(

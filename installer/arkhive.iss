@@ -54,9 +54,12 @@ Source: "target\x86_64-pc-windows-msvc\release\arkhive-client.exe"; DestDir: "{a
 Source: "target\x86_64-pc-windows-msvc\release\arkhive-server.exe"; DestDir: "{app}"; Components: server; Flags: ignoreversion
 Source: "target\x86_64-pc-windows-msvc\release\arkhive-certgen.exe"; DestDir: "{app}"; Components: server; Flags: ignoreversion
 Source: "data\documents\*.md"; DestDir: "{app}\data\documents"; Components: server; Flags: ignoreversion
-Source: "data\users.json"; DestDir: "{app}\data"; Components: server; Flags: ignoreversion onlyifdoesntexist
+Source: "data\users.json"; DestDir: "{app}\data"; Components: server; Flags: ignoreversion
 Source: "config.example.json"; DestDir: "{app}"; DestName: "config.json"; Flags: ignoreversion onlyifdoesntexist
 Source: "assets\icon.ico"; DestDir: "{app}"; DestName: "arkhive.ico"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{app}\data\documents\*.md"; Components: server
 
 [Icons]
 Name: "{group}\Arkhive"; Filename: "{app}\arkhive-client.exe"; WorkingDir: "{app}"; IconFilename: "{app}\arkhive.ico"; Components: client
