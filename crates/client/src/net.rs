@@ -9,8 +9,9 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::de::DeserializeOwned;
 use shared::api;
 use shared::{
-    ApiError, Document, DocumentListItem, DocumentMeta, ErrorCode, HealthResponse, LoginResponse,
-    Role, SearchResponse, SessionInfo,
+    ApiError, ChangePassword, CreateUser, Document, DocumentListItem, DocumentMeta, ErrorCode,
+    HealthResponse, LoginResponse, ResetPassword, SearchResponse, SessionInfo, UpdateProfile,
+    UpdateUser, UserSummary,
 };
 use tokio::sync::mpsc as commands;
 use tokio::task::{AbortHandle, JoinSet};
@@ -72,6 +73,7 @@ impl NetError {
     }
 }
 
+#[derive(Clone)]
 pub struct Api {
     client: Client,
     base: Url,
@@ -166,6 +168,64 @@ impl Api {
 
     pub async fn me(&self, token: &str) -> Result<SessionInfo, NetError> {
         read(self.client.get(self.url(api::ME)).bearer_auth(token)).await
+    }
+
+    fn account_url(&self, username: &str) -> Result<Url, NetError> {
+        let mut url = self.url(api::USERS);
+        url.path_segments_mut()
+            .map_err(|_| NetError::InvalidUrl)?
+            .push(username);
+        Ok(url)
+    }
+
+    async fn manage(
+        &self,
+        token: &str,
+        command: AccountsCommand,
+    ) -> Result<AccountsReply, NetError> {
+        let users = self.url(api::USERS);
+        match command {
+            AccountsCommand::List => read(self.client.get(users).bearer_auth(token))
+                .await
+                .map(AccountsReply::List),
+            AccountsCommand::Create(data) => {
+                read(self.client.post(users).bearer_auth(token).json(&data))
+                    .await
+                    .map(AccountsReply::User)
+            }
+            AccountsCommand::Update(username, data) => read(
+                self.client
+                    .patch(self.account_url(&username)?)
+                    .bearer_auth(token)
+                    .json(&data),
+            )
+            .await
+            .map(AccountsReply::User),
+            AccountsCommand::Reset(username, data) => {
+                let mut url = self.account_url(&username)?;
+                url.path_segments_mut()
+                    .map_err(|_| NetError::InvalidUrl)?
+                    .push("password");
+                read::<()>(self.client.post(url).bearer_auth(token).json(&data)).await?;
+                Ok(AccountsReply::Reset)
+            }
+            AccountsCommand::Profile(data) => read(
+                self.client
+                    .patch(self.url(api::PROFILE))
+                    .bearer_auth(token)
+                    .json(&data),
+            )
+            .await
+            .map(AccountsReply::Profile),
+            AccountsCommand::Change(data) => read(
+                self.client
+                    .put(self.url(api::PASSWORD))
+                    .bearer_auth(token)
+                    .json(&data),
+            )
+            .await
+            .map(AccountsReply::Changed),
+        }
     }
 
     pub async fn documents(&self, token: &str) -> Result<Vec<DocumentMeta>, NetError> {
@@ -321,6 +381,7 @@ pub(crate) enum Command {
     },
     Departments,
     Reload,
+    Accounts(AccountsCommand),
     OpenDocument {
         seq: u64,
         id: String,
@@ -328,10 +389,27 @@ pub(crate) enum Command {
     Health,
 }
 
+pub(crate) enum AccountsCommand {
+    List,
+    Create(CreateUser),
+    Update(String, UpdateUser),
+    Reset(String, ResetPassword),
+    Profile(UpdateProfile),
+    Change(ChangePassword),
+}
+
+pub(crate) enum AccountsReply {
+    List(Vec<UserSummary>),
+    User(UserSummary),
+    Reset,
+    Profile(SessionInfo),
+    Changed(LoginResponse),
+    PasswordChanged,
+}
+
 #[derive(Debug)]
 pub(crate) struct User {
-    pub role: Role,
-    pub display_name: String,
+    pub info: SessionInfo,
     pub pin_scope: String,
 }
 
@@ -340,6 +418,7 @@ pub(crate) enum Event {
     Results(u64, Result<Vec<ResultRow>, NetError>),
     Departments(Result<Vec<String>, NetError>),
     Reload(Result<(), NetError>),
+    Accounts(Result<AccountsReply, NetError>),
     Document(u64, Result<Document, NetError>),
     Health(Result<(), NetError>),
     GuestAvailability(String, bool),
@@ -353,6 +432,7 @@ impl Event {
             Self::Results(_, Err(error))
             | Self::Departments(Err(error))
             | Self::Reload(Err(error))
+            | Self::Accounts(Err(error))
             | Self::Document(_, Err(error)) => error.ends_session(),
             _ => false,
         }
@@ -379,6 +459,7 @@ struct PendingRequests {
     results: Option<AbortHandle>,
     departments: Option<AbortHandle>,
     reload: Option<AbortHandle>,
+    accounts: Option<AbortHandle>,
     document: Option<AbortHandle>,
     health: Option<AbortHandle>,
 }
@@ -424,6 +505,7 @@ async fn run(
     let mut tasks = JoinSet::new();
     let mut pending = PendingRequests::default();
     let mut probe: Option<AbortHandle> = None;
+    let mut renewing = false;
     loop {
         tokio::select! {
             command = commands.recv() => {
@@ -456,9 +538,16 @@ async fn run(
                         tasks = JoinSet::new();
                         pending = PendingRequests::default();
                         session = None;
+                        renewing = false;
                     }
                     request => {
+                        if renewing { continue; }
                         if let Some(session) = &session {
+                            if matches!(request, Command::Accounts(AccountsCommand::Change(_))) {
+                                tasks = JoinSet::new();
+                                pending = PendingRequests::default();
+                                renewing = true;
+                            }
                             start_request(&mut tasks, Arc::clone(session), request, &mut pending);
                         }
                     }
@@ -471,7 +560,19 @@ async fn run(
                         notify(Event::Login(Ok(user)));
                     }
                     Some(Ok(TaskResult::Login(Err(error)))) => notify(Event::Login(Err(error))),
-                    Some(Ok(TaskResult::Request(event))) => {
+                    Some(Ok(TaskResult::Request(mut event))) => {
+                        if let Event::Accounts(result) = &mut event {
+                            renewing = false;
+                            if let Ok(AccountsReply::Changed(response)) = result
+                                && let Some(active) = &session
+                            {
+                                session = Some(Arc::new(Session {
+                                    api: active.api.clone(),
+                                    token: Zeroizing::new(std::mem::take(&mut response.token)),
+                                }));
+                                *result = Ok(AccountsReply::PasswordChanged);
+                            }
+                        }
                         if event.ends_session() {
                             tasks = JoinSet::new();
                             pending = PendingRequests::default();
@@ -498,26 +599,17 @@ async fn authenticate(
     credentials: Option<(String, Zeroizing<String>)>,
 ) -> Result<(Session, User), NetError> {
     let api = Api::new(&server, &ca)?;
-    let username = credentials.as_ref().map_or_else(
-        || "guest".to_owned(),
-        |(username, _)| username.trim().to_lowercase(),
-    );
     let response = match credentials {
         Some((username, password)) => api.login(&username, password.as_str()).await?,
         None => api.guest().await?,
     };
+    let token = Zeroizing::new(response.token);
+    let info = api.me(&token).await?;
     let user = User {
-        role: response.role,
-        pin_scope: pin_scope(&api.base, &username),
-        display_name: response.display_name,
+        pin_scope: pin_scope(&api.base, &info.username),
+        info,
     };
-    Ok((
-        Session {
-            api,
-            token: Zeroizing::new(response.token),
-        },
-        user,
-    ))
+    Ok((Session { api, token }, user))
 }
 
 fn start_request(
@@ -530,6 +622,7 @@ fn start_request(
         Command::Search { .. } | Command::ListDocuments { .. } => &mut pending.results,
         Command::Departments => &mut pending.departments,
         Command::Reload => &mut pending.reload,
+        Command::Accounts(_) => &mut pending.accounts,
         Command::OpenDocument { .. } => &mut pending.document,
         Command::Health => &mut pending.health,
         _ => return,
@@ -571,6 +664,7 @@ fn start_request(
             ),
             Command::Departments => Event::Departments(api.departments(token).await),
             Command::Reload => Event::Reload(api.reload(token).await),
+            Command::Accounts(command) => Event::Accounts(api.manage(token, command).await),
             Command::OpenDocument { seq, id } => {
                 Event::Document(seq, api.document(token, &id).await)
             }

@@ -94,6 +94,9 @@ pub struct AuthUser {
     pub display_name: String,
     pub role: Role,
     pub expires_at: DateTime<Utc>,
+    pub admin: bool,
+    pub managed_by_env: bool,
+    pub session_epoch: u64,
 }
 
 impl AuthUser {
@@ -105,11 +108,30 @@ impl AuthUser {
         }
     }
 
-    pub fn session_info(&self) -> SessionInfo {
+    pub fn require_admin(&self) -> Result<(), AppError> {
+        if self.admin {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
+    pub fn require_profile(&self) -> Result<(), AppError> {
+        if self.username == GUEST_USERNAME || self.managed_by_env {
+            Err(AppError::Forbidden)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn session_info(&self, default_password: bool) -> SessionInfo {
         SessionInfo {
             username: self.username.clone(),
             display_name: self.display_name.clone(),
             role: self.role,
+            admin: self.admin,
+            managed_by_env: self.managed_by_env,
+            default_password: self.admin && default_password,
             expires_at: self.expires_at,
         }
     }
@@ -134,6 +156,9 @@ impl FromRequestParts<AppState> for AuthUser {
                 username: GUEST_USERNAME.to_owned(),
                 display_name: GUEST_DISPLAY_NAME.to_owned(),
                 role: Role::Guest,
+                admin: false,
+                managed_by_env: false,
+                session_epoch: 0,
                 expires_at,
             });
         }
@@ -145,6 +170,9 @@ impl FromRequestParts<AppState> for AuthUser {
             username: user.username.clone(),
             display_name: user.display_name.clone(),
             role: user.role,
+            admin: user.admin,
+            managed_by_env: user.managed_by_env,
+            session_epoch: user.session_epoch,
             expires_at,
         })
     }

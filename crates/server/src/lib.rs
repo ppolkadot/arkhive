@@ -1,3 +1,5 @@
+mod accounts;
+mod atomic;
 pub mod auth;
 pub mod config;
 pub mod documents;
@@ -42,6 +44,7 @@ pub struct AppState {
     pub documents: Arc<DocumentStore>,
     pub tokens: Arc<TokenService>,
     pub limiter: Arc<RateLimiter>,
+    pub password_limiter: Arc<RateLimiter<String>>,
     pub allow_guest: bool,
 }
 
@@ -57,6 +60,7 @@ impl AppState {
             users: Arc::new(users),
             documents: Arc::new(documents),
             tokens: Arc::new(tokens),
+            password_limiter: Arc::new(limiter.for_accounts()),
             limiter: Arc::new(limiter),
             allow_guest,
         }

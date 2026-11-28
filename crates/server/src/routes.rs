@@ -27,7 +27,7 @@ use crate::users::GUEST_USERNAME;
 
 #[derive(FromRequest)]
 #[from_request(via(extract::Json), rejection(AppError))]
-struct ApiJson<T>(T);
+pub(crate) struct ApiJson<T>(pub T);
 
 #[derive(FromRequestParts)]
 #[from_request(via(extract::Query), rejection(AppError))]
@@ -35,7 +35,7 @@ struct ApiQuery<T>(T);
 
 #[derive(FromRequestParts)]
 #[from_request(via(extract::Path), rejection(AppError))]
-struct ApiPath<T>(T);
+pub(crate) struct ApiPath<T>(pub T);
 
 #[derive(Deserialize)]
 struct SearchParams {
@@ -67,6 +67,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route(&format!("{DOCUMENTS}/{{id}}"), get(get_document))
         .route(SEARCH, get(search_documents))
         .merge(limited)
+        .merge(crate::accounts::router())
         .layer(RequestBodyLimitLayer::new(crate::MAX_BODY_BYTES))
 }
 
@@ -104,13 +105,21 @@ async fn login(
     ApiJson(request): ApiJson<LoginRequest>,
 ) -> Result<Json<LoginResponse>, AppError> {
     let users = state.users.clone();
-    let user = tokio::task::spawn_blocking(move || {
-        users.authenticate(&request.username, &request.password)
-    })
-    .await
-    .map_err(|error| AppError::internal(format!("login task failed: {error}")))?
-    .ok_or(AppError::InvalidCredentials)?;
+    let user = state
+        .users
+        .hash_work(move || {
+            let password = zeroize::Zeroizing::new(request.password);
+            users.authenticate(&request.username, &password)
+        })
+        .await?
+        .ok_or(AppError::InvalidCredentials)?;
+    login_response(&state, user)
+}
 
+pub(crate) fn login_response(
+    state: &AppState,
+    user: crate::users::User,
+) -> Result<Json<LoginResponse>, AppError> {
     let issued = state
         .tokens
         .issue(&user.username, user.role, user.session_epoch)?;
@@ -135,8 +144,8 @@ async fn guest(State(state): State<AppState>) -> Result<Json<LoginResponse>, App
     }))
 }
 
-async fn me(user: AuthUser) -> Json<SessionInfo> {
-    Json(user.session_info())
+async fn me(user: AuthUser, State(state): State<AppState>) -> Json<SessionInfo> {
+    Json(user.session_info(state.users.default_password))
 }
 
 async fn departments(user: AuthUser, State(state): State<AppState>) -> Json<Vec<String>> {

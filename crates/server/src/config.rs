@@ -121,6 +121,7 @@ pub struct EnvUser {
     pub username: String,
     pub password: Zeroizing<String>,
     pub role: Role,
+    pub admin: bool,
     pub display_name: String,
 }
 
@@ -230,10 +231,11 @@ fn parse_env_user(index: usize, entry: &str) -> Result<EnvUser, ConfigError> {
     if password.is_empty() {
         return Err(bad("empty password"));
     }
-    let role = match role.to_ascii_lowercase().as_str() {
-        "guest" => Role::Guest,
-        "staff" => Role::Staff,
-        _ => return Err(bad("role must be guest or staff")),
+    let (role, admin) = match role.to_ascii_lowercase().as_str() {
+        "guest" => (Role::Guest, false),
+        "staff" => (Role::Staff, false),
+        "admin" => (Role::Staff, true),
+        _ => return Err(bad("role must be guest, staff or admin")),
     };
     if display_name.is_empty() {
         return Err(bad("empty display name"));
@@ -242,6 +244,7 @@ fn parse_env_user(index: usize, entry: &str) -> Result<EnvUser, ConfigError> {
         username: username.to_owned(),
         password: Zeroizing::new(password.to_owned()),
         role,
+        admin,
         display_name: display_name.to_owned(),
     })
 }
