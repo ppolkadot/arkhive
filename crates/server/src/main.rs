@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use server::config::{Config, Secrets, load_dotenv};
+use server::config::{Config, Secrets};
 use server::error::StartupError;
 use tracing_subscriber::EnvFilter;
 
@@ -32,8 +32,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), StartupError> {
     let config = Config::load(&cli.config)?;
-    load_dotenv()?;
-    let secrets = Secrets::from_env()?;
+    let secrets = Secrets::from_env(&cli.config)?;
     server::serve(&config.server, secrets, shutdown_signal()).await
 }
 
