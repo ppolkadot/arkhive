@@ -1,8 +1,14 @@
 [
-  {
-    "username": "demo",
-    "display_name": "Demo User",
-    "role": "staff",
-    "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$e6rE8DmPzgQPcyW7lqyQ2Q$WSi9m4kdTCqnQPwaNmdz/b4b2zJmb4OiIpmC15d5kvw"
-  }
+    {
+        "username":  "staff",
+        "display_name":  "Staff User",
+        "role":  "staff",
+        "password_hash":  "$argon2id$v=19$m=19456,t=2,p=1$g+JAYhCjsRtX1wH1jDn52Q$U0mUrqiBwwP5diySS7ifHsl6gdYhS0DKRRXv5Akka0Y"
+    },
+    {
+        "username":  "visitor",
+        "display_name":  "Visitor",
+        "role":  "guest",
+        "password_hash":  "$argon2id$v=19$m=19456,t=2,p=1$TY/G+tF1iAkGZlZ4GH5vSQ$0Jyvm/GqmcYRTVuNSqMQOiNtxxbk834WeWCK6Gn4ppc"
+    }
 ]

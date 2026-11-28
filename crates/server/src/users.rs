@@ -312,12 +312,18 @@ mod tests {
     }
 
     #[test]
-    fn committed_users_file_has_working_demo_account() {
+    fn committed_users_file_has_two_working_accounts() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/users.json");
         let store = UserStore::load(&path, vec![]).unwrap();
-        let demo = store.authenticate("demo", "Arkhive@Demo2026").unwrap();
-        assert_eq!(demo.role, Role::Staff);
-        assert_eq!(demo.display_name, "Demo User");
-        assert!(store.authenticate("demo", "wrong").is_none());
+        assert_eq!(store.len(), 2);
+        for (username, password, role, display_name) in [
+            ("staff", "Arkhive@Staff2026", Role::Staff, "Staff User"),
+            ("visitor", "Arkhive@Visitor2026", Role::Guest, "Visitor"),
+        ] {
+            let user = store.authenticate(username, password).unwrap();
+            assert_eq!(user.role, role);
+            assert_eq!(user.display_name, display_name);
+            assert!(store.authenticate(username, "wrong").is_none());
+        }
     }
 }
