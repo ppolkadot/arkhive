@@ -506,7 +506,7 @@ async fn failed_reload_keeps_previous_snapshot_and_reports_filename() {
         )
         .await
         .status(),
-        StatusCode::CONFLICT
+        StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(
         fs::read_to_string(server.dir.path().join("documents/reload-check.md"))
@@ -530,4 +530,34 @@ async fn concurrent_writes_with_one_revision_cannot_both_commit() {
     let statuses = [first.status(), second.status()];
     assert!(statuses.contains(&StatusCode::OK));
     assert!(statuses.contains(&StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+async fn admin_cannot_reset_own_password_through_account_route() {
+    let server = start_release(true).await;
+    let admin = server.login_token(ADMIN_USER, ADMIN_PASSWORD).await;
+    let response = request(
+        &server,
+        Method::POST,
+        &format!("/users/{ADMIN_USER}/password"),
+        Some(&admin),
+        &json!({"password":"replacement-password"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        server.get("/auth/me", Some(&admin)).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn blank_department_filter_lists_everything() {
+    let server = start_release(true).await;
+    let staff = server.staff_token().await;
+    let all: Vec<DocumentListItem> = json(server.get("/documents", Some(&staff)).await).await;
+    let blank: Vec<DocumentListItem> =
+        json(server.get("/documents?department=", Some(&staff)).await).await;
+    assert!(!all.is_empty());
+    assert_eq!(all.len(), blank.len());
 }

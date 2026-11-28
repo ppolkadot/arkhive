@@ -149,7 +149,7 @@ async fn guest(State(state): State<AppState>) -> Result<Json<LoginResponse>, App
 }
 
 async fn me(user: AuthUser, State(state): State<AppState>) -> Json<SessionInfo> {
-    Json(user.session_info(state.users.default_password))
+    Json(user.session_info(state.users.default_password()))
 }
 
 async fn departments(user: AuthUser, State(state): State<AppState>) -> Json<Vec<String>> {
@@ -168,10 +168,13 @@ async fn list_documents(
     ApiQuery(params): ApiQuery<ListParams>,
 ) -> Json<Vec<DocumentListItem>> {
     Json(
-        state
-            .documents
-            .snapshot()
-            .list_items(user.role, params.department.as_deref()),
+        state.documents.snapshot().list_items(
+            user.role,
+            params
+                .department
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+        ),
     )
 }
 
@@ -213,6 +216,9 @@ async fn search_documents(
         user.role,
         query,
         limit,
-        params.department.as_deref(),
+        params
+            .department
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
     )))
 }

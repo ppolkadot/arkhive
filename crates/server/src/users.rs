@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{Mutex, Semaphore};
@@ -86,7 +87,7 @@ pub struct UserStore {
     path: PathBuf,
     writes: Arc<Mutex<()>>,
     hashing: Arc<Semaphore>,
-    pub default_password: bool,
+    default_password: AtomicBool,
 }
 
 pub fn hash_password(password: &str) -> Result<String, UsersError> {
@@ -124,7 +125,11 @@ impl UserStore {
     pub fn load(path: &Path, env_users: Vec<EnvUser>) -> Result<UserStore, UsersError> {
         let mut store = Self::build(read_records(path)?, env_users)?;
         store.path = path.to_owned();
-        store.default_password = store.warn_default_passwords();
+        let in_use = default_passwords_in_use(&store.snapshot());
+        for username in &in_use {
+            tracing::warn!(user = username, "bundled password is still configured");
+        }
+        store.default_password = AtomicBool::new(!in_use.is_empty());
         Ok(store)
     }
 
@@ -153,7 +158,7 @@ impl UserStore {
             path: PathBuf::new(),
             writes: Arc::new(Mutex::new(())),
             hashing: Arc::new(Semaphore::new(4)),
-            default_password: false,
+            default_password: AtomicBool::new(false),
         })
     }
 
@@ -234,19 +239,37 @@ impl UserStore {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let current = store.current(&actor)?;
-            if admin_only && !current.admin { return Err(AppError::Forbidden); }
+            if admin_only && !current.admin {
+                return Err(AppError::Forbidden);
+            }
             let mut users = (*store.snapshot()).clone();
             let had_admin = users.values().any(active_admin);
             apply(&mut users, &target)?;
             if had_admin && !users.values().any(active_admin) {
-                return Err(AppError::Conflict("At least one active admin is required".to_owned()));
+                return Err(AppError::Conflict(
+                    "At least one active admin is required".to_owned(),
+                ));
             }
             let updated = users.get(&target).ok_or(AppError::NotFound)?.user.clone();
             store.persist(&users)?;
+            if BUNDLED_LOGINS
+                .iter()
+                .any(|(username, _)| *username == target)
+            {
+                let in_use = !default_passwords_in_use(&users).is_empty();
+                store.default_password.store(in_use, Ordering::Relaxed);
+            }
             *store.users.write().expect("user store lock poisoned") = Arc::new(users);
-            tracing::info!(target: "audit", actor = %actor.username, target = %target, action = kind);
+            tracing::info!(
+                target: "audit",
+                actor = %actor.username,
+                target = %target,
+                action = kind
+            );
             Ok(updated)
-        }).await.map_err(|error| AppError::internal(format!("account task failed: {error}")))?
+        })
+        .await
+        .map_err(|error| AppError::internal(format!("account task failed: {error}")))?
     }
 
     fn persist(&self, users: &Users) -> Result<(), AppError> {
@@ -264,24 +287,28 @@ impl UserStore {
             .map_err(|error| AppError::internal(error.to_string()))
     }
 
-    fn warn_default_passwords(&self) -> bool {
-        let mut found = false;
-        let users = self.snapshot();
-        for (username, password) in [
-            ("staff", "Arkhive@Staff2026"),
-            ("visitor", "Arkhive@Visitor2026"),
-        ] {
-            if let Some(entry) = users.get(username)
-                && Argon2::default()
+    pub fn default_password(&self) -> bool {
+        self.default_password.load(Ordering::Relaxed)
+    }
+}
+
+const BUNDLED_LOGINS: [(&str, &str); 2] = [
+    ("staff", "Arkhive@Staff2026"),
+    ("visitor", "Arkhive@Visitor2026"),
+];
+
+fn default_passwords_in_use(users: &Users) -> Vec<&'static str> {
+    BUNDLED_LOGINS
+        .into_iter()
+        .filter(|(username, password)| {
+            users.get(*username).is_some_and(|entry| {
+                Argon2::default()
                     .verify_password(password.as_bytes(), entry.password_hash.as_str())
                     .is_ok()
-            {
-                tracing::warn!(user = username, "bundled password is still configured");
-                found = true;
-            }
-        }
-        found
-    }
+            })
+        })
+        .map(|(username, _)| username)
+        .collect()
 }
 
 impl User {

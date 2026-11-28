@@ -389,6 +389,9 @@ impl App {
                         _ => {}
                     }
                 }
+                if matches!(result, Ok(AccountsReply::PasswordChanged)) {
+                    self.archive.reload_pending = false;
+                }
                 if matches!(result, Ok(AccountsReply::PasswordChanged))
                     || matches!(self.archive.results, Load::Loading)
                     || matches!(self.archive.document, Load::Loading)
@@ -893,7 +896,11 @@ impl eframe::App for App {
                         self.send(Command::OpenDocument { seq, id });
                     }
                     editor::Action::Save(save) => {
-                        self.send(Command::SaveDocument(save));
+                        if !self.send(Command::SaveDocument(save))
+                            && let Some(editor) = self.editor.as_mut()
+                        {
+                            editor.save_failed(NetError::WorkerUnavailable);
+                        }
                     }
                 }
             }
@@ -934,6 +941,9 @@ fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<Search
     let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
     let focus = ctx.memory(|memory| memory.focused());
     let query_focused = focus.is_none() || focus == Some(search::input_id());
+    if !query_focused && ctx.egui_wants_keyboard_input() {
+        return (focus_search, None);
+    }
     let key = ctx.input_mut(|input| {
         if input.consume_key(Modifiers::NONE, EguiKey::Escape) {
             return Some(SearchKey::Escape);

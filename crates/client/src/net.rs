@@ -355,7 +355,7 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
         },
         StatusCode::FORBIDDEN => ErrorCode::Forbidden,
         StatusCode::CONFLICT => ErrorCode::Conflict,
-        StatusCode::PAYLOAD_TOO_LARGE => return Err(NetError::DocumentSize),
+        StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::BadRequest,
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(NetError::Timeout),
         _ => match error {
@@ -567,7 +567,9 @@ async fn run(
                         });
                     }
                     Command::Probe { server } => {
-                        if let Some(task) = probe.take() { task.abort(); }
+                        if let Some(task) = probe.take() {
+                            task.abort();
+                        }
                         let ca = ca.clone();
                         probe = Some(tasks.spawn(async move {
                             let allow_guest = match Api::new(&server, &ca) {
@@ -584,7 +586,9 @@ async fn run(
                         renewing = false;
                     }
                     request => {
-                        if renewing { continue; }
+                        if renewing {
+                            continue;
+                        }
                         if let Some(session) = &session {
                             if matches!(request, Command::Accounts(AccountsCommand::Change(_))) {
                                 tasks = JoinSet::new();

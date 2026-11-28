@@ -125,13 +125,19 @@ async fn reset_password(
     ApiJson(request): ApiJson<ResetPassword>,
 ) -> Result<StatusCode, AppError> {
     actor.require_admin()?;
+    let target = normalize_username(&username);
+    if target == actor.username {
+        return Err(AppError::bad_request(
+            "Use the profile password form to change your own password",
+        ));
+    }
     let hash = password_hash(&state, request.password).await?;
     state
         .users
         .change(
             actor,
             true,
-            normalize_username(&username),
+            target,
             "reset_password",
             move |users, target| {
                 let entry = editable(users.get_mut(target))?;
@@ -151,7 +157,7 @@ async fn profile(
 ) -> Result<Json<SessionInfo>, AppError> {
     actor.require_profile()?;
     let name = display_name(request.display_name)?;
-    let mut profile = actor.session_info(state.users.default_password);
+    let mut profile = actor.session_info(state.users.default_password());
     let target = actor.username.clone();
     let user = state
         .users
@@ -163,7 +169,7 @@ async fn profile(
     profile.display_name = user.display_name;
     profile.role = user.role;
     profile.admin = user.admin;
-    profile.default_password = user.admin && state.users.default_password;
+    profile.default_password = user.admin && state.users.default_password();
     Ok(Json(profile))
 }
 
