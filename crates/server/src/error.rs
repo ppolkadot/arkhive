@@ -25,6 +25,12 @@ pub enum AppError {
     Unauthorized,
     #[error("token expired")]
     TokenExpired,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("request body too large")]
+    PayloadTooLarge,
     #[error("not found")]
     NotFound,
     #[error("bad request: {0}")]
@@ -60,6 +66,19 @@ impl AppError {
                 StatusCode::UNAUTHORIZED,
                 ErrorCode::TokenExpired,
                 MSG_TOKEN_EXPIRED.to_owned(),
+            ),
+            AppError::Forbidden => (
+                StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                "Forbidden".to_owned(),
+            ),
+            AppError::Conflict(message) => {
+                (StatusCode::CONFLICT, ErrorCode::Conflict, message.clone())
+            }
+            AppError::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::BadRequest,
+                "Request body too large".to_owned(),
             ),
             AppError::NotFound => (
                 StatusCode::NOT_FOUND,
@@ -104,7 +123,10 @@ impl IntoResponse for AppError {
 }
 
 impl From<JsonRejection> for AppError {
-    fn from(_: JsonRejection) -> Self {
+    fn from(error: JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return AppError::PayloadTooLarge;
+        }
         AppError::bad_request("Malformed or invalid JSON body")
     }
 }

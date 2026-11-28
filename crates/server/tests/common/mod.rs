@@ -85,6 +85,7 @@ pub async fn start_with(options: Options) -> TestServer {
         users_path,
         token_ttl_minutes: 60,
         login_attempts_per_minute: options.login_attempts,
+        allow_guest: true,
     };
     let mut env_users = vec![env_user(
         VISITOR_USER,
@@ -210,6 +211,7 @@ pub async fn json<T: DeserializeOwned>(response: Response) -> T {
 pub fn forge_token(secret: &[u8], subject: &str, role: Role, expires_in_secs: i64) -> String {
     let now = chrono::Utc::now().timestamp();
     let claims = Claims {
+        epoch: 0,
         sub: subject.to_owned(),
         role,
         iat: now,

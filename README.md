@@ -157,7 +157,7 @@ Documents appear in the language in which they were written. Searching for `feri
 
 The default installation includes the client, server and documents. Choose Client only if a server is already available. For local use, open Arkhive Server from the Start menu, then open Arkhive. Setup generates the server certificate and secret.
 
-Setup keeps `config.json` and `.env` and replaces the bundled documents and `data/users.json`. After upgrading from 1.0.0, set `server.host` to `127.0.0.1` for local use. For LAN access, rerun certgen with the same `--host`.
+Setup keeps `config.json`, `.env`, and existing documents and accounts. Older documents may remain. Set `server.documents_dir` to a fresh folder for a clean set. After upgrading from 1.0.0, set `server.host` to `127.0.0.1` for local use. For LAN access, rerun certgen with the same `--host`.
 
 Build the installer in PowerShell.
 

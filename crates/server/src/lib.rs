@@ -18,7 +18,6 @@ use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use shared::api::API_PREFIX;
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
@@ -41,6 +40,7 @@ pub struct AppState {
     pub index: Arc<Index>,
     pub tokens: Arc<TokenService>,
     pub limiter: Arc<RateLimiter>,
+    pub allow_guest: bool,
 }
 
 impl AppState {
@@ -49,12 +49,14 @@ impl AppState {
         index: Index,
         tokens: TokenService,
         limiter: RateLimiter,
+        allow_guest: bool,
     ) -> AppState {
         AppState {
             users: Arc::new(users),
             index: Arc::new(index),
             tokens: Arc::new(tokens),
             limiter: Arc::new(limiter),
+            allow_guest,
         }
     }
 }
@@ -65,7 +67,6 @@ pub fn build_router(state: AppState) -> Router {
         .nest(API_PREFIX, api)
         .fallback(routes::not_found)
         .with_state(state)
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
@@ -161,7 +162,7 @@ pub async fn prepare(config: &ServerConfig, secrets: Secrets) -> Result<Server, 
     Ok(Server {
         listener,
         tls,
-        state: AppState::new(users, index, tokens, limiter),
+        state: AppState::new(users, index, tokens, limiter, config.allow_guest),
     })
 }
 
