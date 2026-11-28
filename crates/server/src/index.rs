@@ -47,7 +47,7 @@ pub enum IndexError {
 
 pub(crate) struct IndexedDoc {
     pub(crate) document: Document,
-    pub(crate) title_words: Vec<String>,
+    pub(crate) title_words: HashSet<String>,
     pub(crate) tag_words: HashSet<String>,
     pub(crate) department_words: HashSet<String>,
     pub(crate) body_terms: HashMap<String, u32>,
@@ -56,7 +56,7 @@ pub(crate) struct IndexedDoc {
 impl IndexedDoc {
     fn new(document: Document) -> IndexedDoc {
         let meta = &document.meta;
-        let title_words = tokenize(&normalize(&meta.title));
+        let title_words = tokenize(&normalize(&meta.title)).into_iter().collect();
         let tag_words = meta
             .tags
             .iter()

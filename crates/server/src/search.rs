@@ -7,11 +7,19 @@ const TITLE_EXACT: f64 = 3.0;
 const TITLE_PREFIX: f64 = 2.0;
 const TITLE_FUZZY: f64 = 1.5;
 const TAG: f64 = 2.0;
+const TAG_PREFIX: f64 = 1.25;
+const TAG_FUZZY: f64 = 1.0;
 const DEPARTMENT: f64 = 1.5;
-const BODY: f64 = 1.0;
+const BODY_MAX_EXACT: f64 = 2.5;
+const BODY_PREFIX: f64 = 0.75;
+const BODY_FUZZY: f64 = 0.5;
 
 const FUZZY_MIN_LEN: usize = 4;
 const FUZZY_THRESHOLD: f64 = 0.8;
+const STOP_WORDS: &[&str] = &[
+    "de", "da", "do", "das", "dos", "a", "o", "as", "os", "e", "em", "para", "por", "com", "um",
+    "uma", "the", "of", "and", "to", "in", "for", "on", "an",
+];
 
 const SNIPPET_LEN: usize = 160;
 const SNIPPET_LEAD: usize = 40;
@@ -57,7 +65,7 @@ pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchRes
 pub fn query_tokens(query: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     for token in tokenize(&normalize(query)) {
-        if !tokens.contains(&token) {
+        if !STOP_WORDS.contains(&token.as_str()) && !tokens.contains(&token) {
             tokens.push(token);
         }
     }
@@ -67,16 +75,37 @@ pub fn query_tokens(query: &str) -> Vec<String> {
 fn score(doc: &IndexedDoc, tokens: &[String]) -> Option<f64> {
     let mut total = 0.0;
     for token in tokens {
-        let mut token_score = title_score(&doc.title_words, token);
-        if doc.tag_words.contains(token) {
-            token_score += TAG;
-        }
+        let token_len = token.chars().count();
+        let mut token_score = if doc.title_words.contains(token) {
+            TITLE_EXACT
+        } else {
+            approximate_score(
+                &doc.title_words,
+                token,
+                token_len,
+                TITLE_PREFIX,
+                TITLE_FUZZY,
+            )
+        };
+        token_score += if doc.tag_words.contains(token) {
+            TAG
+        } else {
+            approximate_score(&doc.tag_words, token, token_len, TAG_PREFIX, TAG_FUZZY)
+        };
         if doc.department_words.contains(token) {
             token_score += DEPARTMENT;
         }
-        if let Some(&frequency) = doc.body_terms.get(token) {
-            token_score += BODY * f64::from(frequency).ln_1p();
-        }
+        token_score += if let Some(&frequency) = doc.body_terms.get(token) {
+            f64::from(frequency).ln_1p().min(BODY_MAX_EXACT)
+        } else {
+            approximate_score(
+                doc.body_terms.keys(),
+                token,
+                token_len,
+                BODY_PREFIX,
+                BODY_FUZZY,
+            )
+        };
         if token_score == 0.0 {
             return None;
         }
@@ -85,17 +114,25 @@ fn score(doc: &IndexedDoc, tokens: &[String]) -> Option<f64> {
     Some(total)
 }
 
-fn title_score(words: &[String], token: &str) -> f64 {
-    let fuzzy_allowed = token.chars().count() >= FUZZY_MIN_LEN;
-    let mut best: f64 = 0.0;
+fn approximate_score<'a>(
+    words: impl IntoIterator<Item = &'a String>,
+    token: &str,
+    token_len: usize,
+    prefix: f64,
+    fuzzy: f64,
+) -> f64 {
+    let mut best = 0.0;
     for word in words {
-        if word == token {
-            return TITLE_EXACT;
-        }
         if word.starts_with(token) {
-            best = best.max(TITLE_PREFIX);
-        } else if fuzzy_allowed && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD {
-            best = best.max(TITLE_FUZZY);
+            return prefix;
+        }
+        if best == 0.0 && token_len >= FUZZY_MIN_LEN {
+            let word_len = word.chars().count();
+            if token_len.min(word_len) as f64 / token_len.max(word_len) as f64 >= FUZZY_THRESHOLD
+                && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD
+            {
+                best = fuzzy;
+            }
         }
     }
     best
@@ -234,10 +271,34 @@ mod tests {
     }
 
     #[test]
-    fn accent_folding_matches_both_ways() {
+    fn portuguese_queries_fold_accents_and_ignore_stop_words() {
         let index = index_of(vec![public("ferias", "Política de Férias", "texto")]);
-        for query in ["politica ferias", "POLÍTICA FÉRIAS", "política férias"] {
+        for query in [
+            "politica ferias",
+            "POLÍTICA DE FÉRIAS",
+            "a política para as férias",
+        ] {
             assert_eq!(search(&index, Role::Staff, query, 10).total, 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn prefixes_and_typos_match_tags_and_body_with_lower_weights() {
+        let index = index_of(vec![
+            public("body", "Hygiene", "Check the equipment before work."),
+            doc(
+                "tag",
+                "Cleaning",
+                &["equipment"],
+                AccessLevel::Public,
+                (2026, 1, 1),
+                "",
+            ),
+            public("title", "Equipment", ""),
+        ]);
+        for query in ["equip", "equipmnt"] {
+            let response = search(&index, Role::Staff, query, 10);
+            assert_eq!(ids(&response), ["title", "tag", "body"]);
         }
     }
 
@@ -308,9 +369,11 @@ mod tests {
     #[test]
     fn blank_token_query_matches_nothing() {
         let index = index_of(vec![public("a", "Alpha", "x")]);
-        let response = search(&index, Role::Staff, " -- ", 10);
-        assert_eq!(response.total, 0);
-        assert!(response.hits.is_empty());
+        for query in [" -- ", "de das para com", "the and to an"] {
+            let response = search(&index, Role::Staff, query, 10);
+            assert_eq!(response.total, 0);
+            assert!(response.hits.is_empty());
+        }
     }
 
     #[test]
@@ -354,8 +417,10 @@ mod tests {
         assert_eq!(guest.total, 1);
         let staff = search(&index, Role::Staff, "zephyr", 10);
         assert_eq!(staff.total, 2);
-        let guest_title = search(&index, Role::Guest, "plans", 10);
-        assert_eq!(guest_title.total, 0);
+        for query in ["plans", "pla", "palns"] {
+            assert_eq!(search(&index, Role::Guest, query, 10).total, 0);
+            assert_eq!(ids(&search(&index, Role::Staff, query, 10)), ["closed"]);
+        }
     }
 
     #[test]
@@ -370,7 +435,7 @@ mod tests {
 
     #[test]
     fn snippet_keeps_original_accents() {
-        let body = "Introdução geral. A política de férias aplica-se a todos os colaboradores.";
+        let body = "Introdução geral. A política de férias aplica-se a toda a equipe.";
         let text = snippet(body, &["ferias".to_owned()]);
         assert!(text.contains("férias"));
     }
