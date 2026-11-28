@@ -14,6 +14,7 @@ const BODY_MAX_EXACT: f64 = 2.5;
 const BODY_PREFIX: f64 = 0.75;
 const BODY_FUZZY: f64 = 0.5;
 
+const PREFIX_MIN_LEN: usize = 3;
 const FUZZY_MIN_LEN: usize = 4;
 const FUZZY_THRESHOLD: f64 = 0.8;
 const STOP_WORDS: &[&str] = &[
@@ -83,26 +84,32 @@ fn score(doc: &IndexedDoc, tokens: &[String]) -> Option<f64> {
                 &doc.title_words,
                 token,
                 token_len,
-                TITLE_PREFIX,
+                Some(TITLE_PREFIX),
                 TITLE_FUZZY,
             )
         };
         token_score += if doc.tag_words.contains(token) {
             TAG
         } else {
-            approximate_score(&doc.tag_words, token, token_len, TAG_PREFIX, TAG_FUZZY)
+            approximate_score(
+                &doc.tag_words,
+                token,
+                token_len,
+                (token_len >= PREFIX_MIN_LEN).then_some(TAG_PREFIX),
+                TAG_FUZZY,
+            )
         };
         if doc.department_words.contains(token) {
             token_score += DEPARTMENT;
         }
         token_score += if let Some(&frequency) = doc.body_terms.get(token) {
-            f64::from(frequency).ln_1p().min(BODY_MAX_EXACT)
+            f64::from(frequency).ln_1p().clamp(1.0, BODY_MAX_EXACT)
         } else {
             approximate_score(
                 doc.body_terms.keys(),
                 token,
                 token_len,
-                BODY_PREFIX,
+                (token_len >= PREFIX_MIN_LEN).then_some(BODY_PREFIX),
                 BODY_FUZZY,
             )
         };
@@ -118,24 +125,30 @@ fn approximate_score<'a>(
     words: impl IntoIterator<Item = &'a String>,
     token: &str,
     token_len: usize,
-    prefix: f64,
+    prefix: Option<f64>,
     fuzzy: f64,
 ) -> f64 {
     let mut best = 0.0;
     for word in words {
-        if word.starts_with(token) {
+        if let Some(prefix) = prefix
+            && word.starts_with(token)
+        {
             return prefix;
         }
-        if best == 0.0 && token_len >= FUZZY_MIN_LEN {
-            let word_len = word.chars().count();
-            if token_len.min(word_len) as f64 / token_len.max(word_len) as f64 >= FUZZY_THRESHOLD
-                && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD
-            {
-                best = fuzzy;
-            }
+        if best == 0.0 && is_fuzzy_match(token, token_len, word) {
+            best = fuzzy;
         }
     }
     best
+}
+
+fn is_fuzzy_match(token: &str, token_len: usize, word: &str) -> bool {
+    if token_len < FUZZY_MIN_LEN {
+        return false;
+    }
+    let word_len = word.chars().count();
+    token_len.min(word_len) as f64 / token_len.max(word_len) as f64 >= FUZZY_THRESHOLD
+        && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD
 }
 
 pub fn snippet(body: &str, tokens: &[String]) -> String {
@@ -190,6 +203,18 @@ pub fn snippet(body: &str, tokens: &[String]) -> String {
 }
 
 fn first_match(normalized: &str, tokens: &[String]) -> Option<(usize, usize)> {
+    find_word(normalized, |word| tokens.iter().any(|token| token == word)).or_else(|| {
+        find_word(normalized, |word| {
+            tokens.iter().any(|token| {
+                let token_len = token.chars().count();
+                (token_len >= PREFIX_MIN_LEN && word.starts_with(token.as_str()))
+                    || is_fuzzy_match(token, token_len, word)
+            })
+        })
+    })
+}
+
+fn find_word(normalized: &str, matches: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
     let mut word_start: Option<usize> = None;
     let sentinel = (normalized.len(), ' ');
     for (position, ch) in normalized.char_indices().chain(std::iter::once(sentinel)) {
@@ -197,7 +222,7 @@ fn first_match(normalized: &str, tokens: &[String]) -> Option<(usize, usize)> {
             word_start.get_or_insert(position);
         } else if let Some(start) = word_start.take() {
             let word = &normalized[start..position];
-            if tokens.iter().any(|token| token == word) {
+            if matches(word) {
                 return Some((start, position));
             }
         }
@@ -325,7 +350,7 @@ mod tests {
                 (2026, 1, 1),
                 "",
             ),
-            public("c", "Gamma", "delta delta"),
+            public("c", "Gamma", "delta delta delta"),
         ]);
         let title = search(&index, Role::Staff, "alpha", 1);
         assert!((title.hits[0].score - 3.0).abs() < 1e-6);
@@ -334,7 +359,36 @@ mod tests {
         let department = search(&index, Role::Staff, "operations", 1);
         assert!((department.hits[0].score - 1.5).abs() < 1e-6);
         let body = search(&index, Role::Staff, "delta", 1);
-        assert!((body.hits[0].score - 3f32.ln()).abs() < 1e-6);
+        assert!((body.hits[0].score - 4f32.ln()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_body_word_beats_body_prefix() {
+        let index = index_of(vec![
+            public("prefix", "One", "lotes"),
+            public("exact", "Two", "lote"),
+        ]);
+        assert_eq!(
+            ids(&search(&index, Role::Staff, "lote", 10)),
+            ["exact", "prefix"]
+        );
+    }
+
+    #[test]
+    fn short_tokens_need_whole_words_outside_titles() {
+        let index = index_of(vec![
+            public("box", "Caixa", "abrir bandeja"),
+            public("b", "Caixa", "turno b"),
+        ]);
+        assert_eq!(ids(&search(&index, Role::Staff, "caixa b", 10)), ["b"]);
+        assert_eq!(search(&index, Role::Staff, "ba", 10).total, 0);
+    }
+
+    #[test]
+    fn snippet_centres_on_prefix_and_typo_matches() {
+        let body = format!("{} armazenamento seco", "x ".repeat(120));
+        assert!(snippet(&body, &["armazen".to_owned()]).contains("armazenamento"));
+        assert!(snippet(&body, &["armazenamneto".to_owned()]).contains("armazenamento"));
     }
 
     #[test]
