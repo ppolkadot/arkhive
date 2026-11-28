@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, RichText, Stroke,
-    TextStyle, Theme, Ui,
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Stroke, TextStyle,
+    Theme, Ui,
 };
 
 pub const BG: Color32 = Color32::from_rgb(11, 11, 12);
@@ -25,6 +25,13 @@ pub fn medium(size: f32) -> FontId {
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "Phosphor".into(),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Phosphor-Regular.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(crate::icons::family(), vec!["Phosphor".into()]);
     fonts.font_data.insert(
         "Manrope".into(),
         FontData::from_static(include_bytes!("../../../assets/fonts/Manrope-Regular.ttf")).into(),
@@ -91,14 +98,58 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
+pub fn chip(ui: &mut Ui, text: impl Into<egui::WidgetText>, color: Color32) -> egui::Response {
     Frame::new()
         .fill(SECONDARY)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(4)
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(color))
+            ui.label(
+                text.into()
+                    .color(color)
+                    .fallback_text_style(TextStyle::Small),
+            )
         })
         .response
+}
+
+pub fn set_motion(ctx: &egui::Context, reduce: bool) {
+    ctx.style_mut_of(Theme::Dark, |style| {
+        style.animation_time = if reduce { 0.0 } else { 0.15 }
+    });
+}
+
+pub fn animated(ui: &Ui, id: egui::Id, target: bool) -> f32 {
+    ui.ctx()
+        .animate_bool_with_time(id, target, ui.style().animation_time)
+}
+
+pub fn selectable_chip(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
+    let content = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), medium(12.0), TEXT);
+    let size = content.size() + egui::vec2(16.0, 8.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
+    let hover = animated(
+        ui,
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+    );
+    let selection = animated(ui, response.id.with("selection"), selected);
+    let fill = ELEVATED
+        .lerp_to_gamma(SECONDARY, hover)
+        .lerp_to_gamma(SELECTED, selection);
+    let border = BORDER.lerp_to_gamma(SELECTED_BORDER, hover.max(selection));
+    ui.painter().rect(
+        rect,
+        4,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - content.size() * 0.5, content, TEXT);
+    response
 }

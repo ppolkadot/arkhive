@@ -3,8 +3,8 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use shared::{AccessLevel, Document};
 
 use crate::i18n::{Key, Lang, date, t};
-use crate::theme;
 use crate::views::{Load, search};
+use crate::{icons, theme};
 
 pub enum Action {
     None,
@@ -73,7 +73,11 @@ pub fn show(
                                 if pin.clicked() {
                                     action = Action::Pin;
                                 }
-                                if staff && ui.button(t(lang, Key::EditDocument)).clicked() {
+                                if staff
+                                    && ui
+                                        .add(icons::action(icons::EDIT, t(lang, Key::EditDocument)))
+                                        .clicked()
+                                {
                                     action = Action::Edit;
                                 }
                             });

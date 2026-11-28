@@ -6,8 +6,8 @@ use shared::{AccessLevel, api::MAX_QUERY_LEN};
 
 use crate::i18n::{Key, Lang, date, t};
 use crate::net::ResultRow;
-use crate::theme;
 use crate::views::Load;
+use crate::{icons, theme};
 
 pub fn input_id() -> Id {
     Id::unique("document-query")
@@ -20,7 +20,7 @@ pub struct Bar<'a> {
     pub department: &'a mut Option<String>,
     pub staff: bool,
     pub reload_pending: bool,
-    pub reload_message: Option<(Key, bool)>,
+    pub reload_message: Option<(Key, bool, f32)>,
 }
 
 #[derive(Default)]
@@ -65,15 +65,7 @@ pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
                 .show(ui, |ui| {
                     let field_width = ui.available_width() - 84.0;
                     ui.horizontal(|ui| {
-                        let (icon, _) =
-                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-                        let stroke = Stroke::new(1.3, theme::MUTED);
-                        let center = icon.center() - egui::vec2(1.5, 1.5);
-                        ui.painter().circle_stroke(center, 4.0, stroke);
-                        ui.painter().line_segment(
-                            [center + egui::vec2(3.0, 3.0), center + egui::vec2(6.0, 6.0)],
-                            stroke,
-                        );
+                        ui.label(icons::glyph(icons::SEARCH, 17.0, theme::MUTED));
                         let field = ui.add(
                             TextEdit::singleline(query)
                                 .id(input_id())
@@ -101,11 +93,13 @@ pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     if staff {
-                        actions.new_document = ui.button(t(lang, Key::NewDocument)).clicked();
+                        actions.new_document = ui
+                            .add(icons::action(icons::NEW, t(lang, Key::NewDocument)))
+                            .clicked();
                         actions.reload = ui
                             .add_enabled(
                                 !reload_pending,
-                                egui::Button::new(t(lang, Key::ReloadIndex)),
+                                icons::action(icons::RELOAD, t(lang, Key::ReloadIndex)),
                             )
                             .clicked();
                     }
@@ -113,12 +107,12 @@ pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
                         .id_salt("departments")
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        department.is_none(),
-                                        t(lang, Key::AllDepartments),
-                                    )
-                                    .clicked()
+                                if theme::selectable_chip(
+                                    ui,
+                                    t(lang, Key::AllDepartments),
+                                    department.is_none(),
+                                )
+                                .clicked()
                                     && department.is_some()
                                 {
                                     *department = None;
@@ -126,7 +120,9 @@ pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
                                 }
                                 for name in departments {
                                     let selected = department.as_ref() == Some(name);
-                                    if ui.selectable_label(selected, name).clicked() && !selected {
+                                    if theme::selectable_chip(ui, name, selected).clicked()
+                                        && !selected
+                                    {
                                         *department = Some(name.clone());
                                         actions.department_changed = true;
                                     }
@@ -135,11 +131,14 @@ pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
                         });
                 });
             }
-            if let Some((message, error)) = reload_message {
-                ui.colored_label(
-                    if error { theme::ERROR } else { theme::MUTED },
-                    t(lang, message),
-                );
+            if let Some((message, error, opacity)) = reload_message {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(opacity);
+                    ui.colored_label(
+                        if error { theme::ERROR } else { theme::MUTED },
+                        t(lang, message),
+                    );
+                });
             }
             actions
         })
@@ -264,13 +263,16 @@ fn row(ui: &mut Ui, lang: Lang, row: &ResultRow, selected: bool, height: f32) ->
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &row.meta.title));
-    let (fill, border) = if selected {
-        (theme::SELECTED, theme::SELECTED_BORDER)
-    } else if response.hovered() || response.has_focus() {
-        (theme::SECONDARY, theme::SELECTED_BORDER)
-    } else {
-        (theme::ELEVATED, theme::BORDER)
-    };
+    let hover = theme::animated(
+        ui,
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+    );
+    let selection = theme::animated(ui, response.id.with("selection"), selected);
+    let fill = theme::ELEVATED
+        .lerp_to_gamma(theme::SECONDARY, hover)
+        .lerp_to_gamma(theme::SELECTED, selection);
+    let border = theme::BORDER.lerp_to_gamma(theme::SELECTED_BORDER, hover.max(selection));
     let painter = ui.painter();
     painter.rect(rect, 5, fill, Stroke::new(1.0, border), StrokeKind::Inside);
     let start = rect.min + egui::vec2(12.0, 7.0);
@@ -343,7 +345,12 @@ fn line(
 }
 
 pub fn pin_button(pinned: bool) -> egui::Button<'static> {
-    egui::Button::new(if pinned { "\u{2605}" } else { "\u{2606}" }).frame(false)
+    egui::Button::new(icons::glyph(
+        icons::STAR,
+        16.0,
+        if pinned { theme::ACCENT } else { theme::MUTED },
+    ))
+    .selected(pinned)
 }
 
 pub fn pin_label(lang: Lang, pinned: bool) -> &'static str {

@@ -45,6 +45,10 @@ translations! {
     SignOut => "Sign out", "Sair";
     English => "EN", "EN";
     Portuguese => "PT", "PT";
+    EnglishName => "English", "Inglês";
+    PortugueseName => "Portuguese", "Português";
+    Language => "Language and display", "Idioma e exibição";
+    ReduceMotion => "Reduce motion", "Reduzir movimento";
     Search => "Search documents…", "Buscar documentos…";
     SearchShortcut => "Ctrl+K", "Ctrl+K";
     Recent => "Recent documents", "Documentos recentes";

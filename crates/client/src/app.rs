@@ -22,10 +22,13 @@ use crate::views::{Load, accounts, editor, login, search, status, viewer};
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PINS: usize = 128;
+const NOTICE_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
     lang: Lang,
+    #[serde(default)]
+    reduce_motion: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pins: BTreeMap<String, Vec<String>>,
 }
@@ -46,9 +49,28 @@ fn startup_settings(
         server,
         Preferences {
             lang,
+            reduce_motion: saved
+                .as_ref()
+                .is_some_and(|preferences| preferences.reduce_motion),
             pins: saved.map_or_else(BTreeMap::new, |preferences| preferences.pins),
         },
     )
+}
+
+struct Notice {
+    key: Key,
+    error: bool,
+    expires: Option<Instant>,
+}
+
+impl Notice {
+    fn new(key: Key, error: bool) -> Self {
+        Self {
+            key,
+            error,
+            expires: (!error).then(|| Instant::now() + NOTICE_TIME),
+        }
+    }
 }
 
 struct Archive {
@@ -62,7 +84,7 @@ struct Archive {
     department: Option<String>,
     departments: Vec<String>,
     reload_pending: bool,
-    reload_message: Option<(Key, bool)>,
+    reload_message: Option<Notice>,
     document: Load<Document>,
     document_id: Option<String>,
     document_seq: Sequence,
@@ -162,9 +184,11 @@ impl App {
                 [icon.width as usize, icon.height as usize],
                 &icon.rgba,
             );
-            context
-                .egui_ctx
-                .load_texture("arkhive-mark", pixels, egui::TextureOptions::LINEAR)
+            context.egui_ctx.load_texture(
+                "arkhive-mark",
+                pixels,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            )
         });
         let (config, config_error) = match config {
             Ok(config) => (Some(config), None),
@@ -174,6 +198,7 @@ impl App {
             .as_ref()
             .map_or_else(PathBuf::new, |config| config.ca_path.clone());
         let (server, preferences) = startup_settings(config.as_ref(), context.storage, lang);
+        theme::set_motion(&context.egui_ctx, preferences.reduce_motion);
         let allow_guest_button = config
             .as_ref()
             .is_none_or(|config| config.allow_guest_button);
@@ -342,9 +367,9 @@ impl App {
                             self.archive.document = Load::Empty;
                             self.open_document(id);
                         }
-                        (Key::IndexReloaded, false)
+                        Notice::new(Key::IndexReloaded, false)
                     }
-                    Err(error) => (error.key(), true),
+                    Err(error) => Notice::new(error.key(), true),
                 });
             }
             Event::Accounts(result) if self.user.is_some() => {
@@ -389,7 +414,7 @@ impl App {
                         self.archive.document_id = Some(document.meta.id.clone());
                         self.archive.reselect = Some(document.meta.id.clone());
                         self.archive.document = Load::Ready(document);
-                        self.archive.reload_message = Some((Key::DocumentSaved, false));
+                        self.archive.reload_message = Some(Notice::new(Key::DocumentSaved, false));
                         self.send(Command::Departments);
                         self.fetch_results();
                     }
@@ -620,11 +645,32 @@ impl App {
         }
     }
 
+    fn notice(&mut self, ui: &Ui) -> Option<(Key, bool, f32)> {
+        let now = Instant::now();
+        let active = self.archive.reload_message.as_ref().is_some_and(|notice| {
+            notice.expires.is_none_or(|expires| {
+                if expires > now {
+                    ui.ctx().request_repaint_after(expires - now);
+                }
+                expires > now
+            })
+        });
+        let opacity = theme::animated(ui, egui::Id::unique("archive-notice"), active);
+        if !active && opacity == 0.0 {
+            self.archive.reload_message = None;
+        }
+        self.archive
+            .reload_message
+            .as_ref()
+            .map(|notice| (notice.key, notice.error, opacity))
+    }
+
     fn archive_ui(&mut self, ui: &mut Ui, lang: Lang) {
         let staff = self
             .user
             .as_ref()
             .is_some_and(|user| user.info.role == shared::Role::Staff);
+        let reload_message = self.notice(ui);
         let bar = search::bar(
             ui,
             lang,
@@ -635,7 +681,7 @@ impl App {
                 department: &mut self.archive.department,
                 staff,
                 reload_pending: self.archive.reload_pending,
-                reload_message: self.archive.reload_message,
+                reload_message,
             },
         );
         if bar.new_document && self.editor.is_none() {
@@ -815,6 +861,7 @@ impl eframe::App for App {
         let status = status::show(
             ui,
             &mut self.preferences.lang,
+            &mut self.preferences.reduce_motion,
             self.connection,
             self.verified,
             self.user.as_ref(),
@@ -823,6 +870,12 @@ impl eframe::App for App {
             self.end_session(None);
         }
         let lang = self.preferences.lang;
+        let warning =
+            should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed);
+        let warning_opacity = theme::animated(ui, egui::Id::unique("default-password"), warning);
+        if self.user.is_none() {
+            theme::animated(ui, egui::Id::unique("archive-notice"), false);
+        }
         if let Some(user) = &self.user {
             if status.profile {
                 self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
@@ -830,10 +883,11 @@ impl eframe::App for App {
             if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
                 self.account = Some(accounts::Dialog::users());
             }
-            if should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed) {
+            if warning_opacity > 0.0 {
                 egui::Panel::top("default-password")
                     .resizable(false)
                     .show(ui, |ui| {
+                        ui.multiply_opacity(warning_opacity);
                         ui.horizontal(|ui| {
                             ui.label(t(lang, Key::DefaultPassword));
                             if ui.small_button(t(lang, Key::Dismiss)).clicked() {
@@ -944,7 +998,7 @@ mod tests {
         eframe::set_value(&mut storage, PREFERENCES, &preferences);
         assert_eq!(
             storage.get_string(PREFERENCES).as_deref(),
-            Some("(lang:Pt)")
+            Some("(lang:Pt,reduce_motion:false)")
         );
     }
 }
