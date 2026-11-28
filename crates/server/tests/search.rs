@@ -22,7 +22,11 @@ fn ids(response: &SearchResponse) -> Vec<&str> {
 #[tokio::test]
 async fn accents_are_folded() {
     let server = start().await;
-    for query in ["politica ferias", "Pol\u{ed}tica F\u{e9}rias", "POLITICA"] {
+    for query in [
+        "politica ferias",
+        "Pol\u{ed}tica de F\u{e9}rias",
+        "POLITICA",
+    ] {
         let response = staff_search(&server, query).await;
         assert_eq!(response.hits[0].meta.id, "politica-ferias", "{query}");
         assert_eq!(response.hits[0].meta.title, "Pol\u{ed}tica de F\u{e9}rias");
@@ -30,10 +34,18 @@ async fn accents_are_folded() {
 }
 
 #[tokio::test]
-async fn typos_still_match_title_words() {
+async fn stop_words_only_give_an_empty_response() {
+    let server = start().await;
+    let response = staff_search(&server, "de a e the and").await;
+    assert_eq!(response.total, 0);
+    assert!(response.hits.is_empty());
+}
+
+#[tokio::test]
+async fn typo_in_title_outranks_typo_in_body() {
     let server = start().await;
     let response = staff_search(&server, "pasword").await;
-    assert_eq!(ids(&response), ["password-policy"]);
+    assert_eq!(ids(&response), ["password-policy", "vpn-guide"]);
 }
 
 #[tokio::test]
