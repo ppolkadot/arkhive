@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -19,11 +19,13 @@ use crate::views::{Load, login, search, status, viewer};
 
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
-const PREVIEW_BATCH_SIZE: usize = 4;
+const MAX_PINS: usize = 128;
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
     lang: Lang,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pins: BTreeMap<String, Vec<String>>,
 }
 
 fn startup_settings(
@@ -32,14 +34,19 @@ fn startup_settings(
     system_lang: Lang,
 ) -> (String, Preferences) {
     let server = config.map_or_else(String::new, |config| config.server_url.clone());
-    let preferences =
-        storage.and_then(|storage| eframe::get_value::<Preferences>(storage, PREFERENCES));
+    let saved = storage.and_then(|storage| eframe::get_value::<Preferences>(storage, PREFERENCES));
     let lang = config
         .and_then(|config| config.locale.as_deref())
         .map(|locale| Lang::from_locale(Some(locale)))
-        .or_else(|| preferences.map(|preferences| preferences.lang))
+        .or_else(|| saved.as_ref().map(|preferences| preferences.lang))
         .unwrap_or(system_lang);
-    (server, Preferences { lang })
+    (
+        server,
+        Preferences {
+            lang,
+            pins: saved.map_or_else(BTreeMap::new, |preferences| preferences.pins),
+        },
+    )
 }
 
 struct Archive {
@@ -50,7 +57,10 @@ struct Archive {
     results: Load<Vec<ResultRow>>,
     result_seq: Sequence,
     debounce: Debounce,
-    previews_loading: bool,
+    department: Option<String>,
+    departments: Vec<String>,
+    reload_pending: bool,
+    reload_message: Option<(Key, bool)>,
     document: Load<Document>,
     document_id: Option<String>,
     document_seq: Sequence,
@@ -67,7 +77,10 @@ impl Default for Archive {
             results: Load::Empty,
             result_seq: Sequence::default(),
             debounce: Debounce::default(),
-            previews_loading: false,
+            department: None,
+            departments: Vec::new(),
+            reload_pending: false,
+            reload_message: None,
             document: Load::Empty,
             document_id: None,
             document_seq: Sequence::default(),
@@ -258,6 +271,7 @@ impl App {
                         self.focus_search = true;
                         self.next_health = Some(Instant::now() + HEALTH_INTERVAL);
                         self.observe::<()>(Ok(()));
+                        self.send(Command::Departments);
                         self.fetch_results();
                     }
                     Err(error) => {
@@ -272,7 +286,17 @@ impl App {
             {
                 self.observe(result.as_ref().map_err(|error| *error));
                 self.archive.results = match result {
-                    Ok(rows) => {
+                    Ok(mut rows) => {
+                        if self.archive.query.trim().is_empty() {
+                            if self.archive.department.is_none()
+                                && let Some(user) = &self.user
+                                && let Some(pins) = self.preferences.pins.get_mut(&user.pin_scope)
+                            {
+                                pins.retain(|id| rows.iter().any(|row| row.meta.id == *id));
+                            }
+                            let pins = self.pins();
+                            rows.sort_by_key(|row| !pins.contains(&row.meta.id));
+                        }
                         if let Some(id) = self.archive.reselect.take()
                             && let Some(index) = rows.iter().position(|row| row.meta.id == id)
                         {
@@ -284,25 +308,33 @@ impl App {
                     Err(error) => Load::Failed(error),
                 };
             }
-            Event::Previews(seq, result)
-                if self.user.is_some() && self.archive.result_seq.accepts(seq) =>
-            {
-                self.archive.previews_loading = false;
-                match result {
-                    Ok(previews) => {
-                        if let Load::Ready(rows) = &mut self.archive.results {
-                            for (index, text) in previews {
-                                if let Some(row) = rows.get_mut(index) {
-                                    row.snippet = Some(text);
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        self.worker = None;
-                        self.end_session(Some(Key::WorkerUnavailable));
-                    }
+            Event::Departments(Ok(departments)) if self.user.is_some() => {
+                self.archive.departments = departments;
+                if self
+                    .archive
+                    .department
+                    .as_ref()
+                    .is_some_and(|name| !self.archive.departments.contains(name))
+                {
+                    self.archive.department = None;
+                    self.archive.selection.clear();
+                    self.fetch_results();
                 }
+            }
+            Event::Reload(result) if self.user.is_some() => {
+                self.archive.reload_pending = false;
+                self.archive.reload_message = Some(match result {
+                    Ok(()) => {
+                        self.send(Command::Departments);
+                        self.fetch_results();
+                        if let Some(id) = self.archive.document_id.clone() {
+                            self.archive.document = Load::Empty;
+                            self.open_document(id);
+                        }
+                        (Key::IndexReloaded, false)
+                    }
+                    Err(error) => (error.key(), true),
+                });
             }
             Event::Document(seq, result)
                 if self.user.is_some() && self.archive.document_seq.accepts(seq) =>
@@ -347,15 +379,16 @@ impl App {
 
     fn fetch_results(&mut self) {
         self.archive.debounce.clear();
-        self.archive.previews_loading = false;
         let seq = self.archive.result_seq.advance();
         let query = self.archive.query.trim();
+        let department = self.archive.department.clone();
         let command = if query.is_empty() {
-            Command::ListDocuments { seq }
+            Command::ListDocuments { seq, department }
         } else {
             Command::Search {
                 seq,
                 q: query.to_owned(),
+                department,
             }
         };
         if self.send(command) {
@@ -377,27 +410,48 @@ impl App {
         }
     }
 
-    fn fetch_previews(&mut self, visible: Range<usize>) {
-        if self.archive.previews_loading || !self.archive.query.trim().is_empty() {
-            return;
+    fn pins(&self) -> &[String] {
+        self.user
+            .as_ref()
+            .and_then(|user| self.preferences.pins.get(&user.pin_scope))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn toggle_pin(&mut self, id: String) {
+        let Some(user) = &self.user else { return };
+        let pins = self
+            .preferences
+            .pins
+            .entry(user.pin_scope.clone())
+            .or_default();
+        if let Some(index) = pins.iter().position(|pin| *pin == id) {
+            pins.remove(index);
+        } else {
+            if pins.len() >= MAX_PINS {
+                pins.remove(0);
+            }
+            pins.push(id);
         }
-        let Load::Ready(results) = &self.archive.results else {
-            return;
-        };
-        let rows: Vec<_> = visible
-            .filter_map(|index| {
-                let row = results.get(index)?;
-                row.snippet.is_none().then(|| (index, row.meta.id.clone()))
-            })
-            .take(PREVIEW_BATCH_SIZE)
-            .collect();
-        if !rows.is_empty()
-            && self.send(Command::Previews {
-                seq: self.archive.result_seq.current(),
-                rows,
-            })
+        if self.archive.query.trim().is_empty()
+            && let Load::Ready(rows) = &mut self.archive.results
         {
-            self.archive.previews_loading = true;
+            let selected = self
+                .archive
+                .selection
+                .index()
+                .and_then(|index| rows.get(index))
+                .map(|row| row.meta.id.clone());
+            rows.sort_by(|a, b| {
+                pins.contains(&b.meta.id)
+                    .cmp(&pins.contains(&a.meta.id))
+                    .then_with(|| b.meta.updated.cmp(&a.meta.updated))
+                    .then_with(|| a.meta.id.cmp(&b.meta.id))
+            });
+            if let Some(index) =
+                selected.and_then(|id| rows.iter().position(|row| row.meta.id == id))
+            {
+                self.archive.selection.select(index);
+            }
         }
     }
 
@@ -491,12 +545,33 @@ impl App {
     }
 
     fn archive_ui(&mut self, ui: &mut Ui, lang: Lang) {
-        if search::bar(
+        let staff = self
+            .user
+            .as_ref()
+            .is_some_and(|user| user.role == shared::Role::Staff);
+        let bar = search::bar(
             ui,
             lang,
-            &mut self.archive.query,
-            std::mem::take(&mut self.focus_search),
-        ) {
+            search::Bar {
+                query: &mut self.archive.query,
+                focus: std::mem::take(&mut self.focus_search),
+                departments: &self.archive.departments,
+                department: &mut self.archive.department,
+                staff,
+                reload_pending: self.archive.reload_pending,
+                reload_message: self.archive.reload_message,
+            },
+        );
+        if bar.reload && self.send(Command::Reload) {
+            self.archive.reload_pending = true;
+            self.archive.reload_message = None;
+        }
+        if bar.department_changed {
+            self.archive.selection.clear();
+            self.archive.reselect = None;
+            self.archive.scroll_to = Some(0);
+            self.fetch_results();
+        } else if bar.query_changed {
             let now = Instant::now();
             self.query_changed(now);
             if let Some(remaining) = self.archive.debounce.remaining(now) {
@@ -515,6 +590,7 @@ impl App {
             self.archive.query.trim().is_empty(),
             self.archive.selection.index(),
             scroll_to,
+            self.pins(),
         );
         if let Some(index) = actions.selected {
             self.open_row(index);
@@ -524,16 +600,28 @@ impl App {
         if actions.retry {
             self.fetch_results();
         }
-        self.fetch_previews(actions.visible);
-        if viewer::show(
+        if let Some(id) = actions.pin {
+            self.toggle_pin(id);
+        }
+        let pinned = self
+            .archive
+            .document_id
+            .as_ref()
+            .is_some_and(|id| self.pins().contains(id));
+        let action = viewer::show(
             ui,
             lang,
             &self.archive.document,
             &mut self.archive.markdown_cache,
             self.archive.document_seq.current(),
-        ) && let Some(id) = self.archive.document_id.clone()
-        {
-            self.open_document(id);
+            pinned,
+        );
+        if let Some(id) = self.archive.document_id.clone() {
+            match action {
+                viewer::Action::Retry => self.open_document(id),
+                viewer::Action::Pin => self.toggle_pin(id),
+                viewer::Action::None => {}
+            }
         }
     }
 

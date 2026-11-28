@@ -1,5 +1,3 @@
-use std::ops::Range;
-
 use eframe::egui::{
     self, Frame, Id, Margin, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
     Ui, WidgetInfo,
@@ -15,7 +13,33 @@ pub fn input_id() -> Id {
     Id::unique("document-query")
 }
 
-pub fn bar(ui: &mut Ui, lang: Lang, query: &mut String, focus: bool) -> bool {
+pub struct Bar<'a> {
+    pub query: &'a mut String,
+    pub focus: bool,
+    pub departments: &'a [String],
+    pub department: &'a mut Option<String>,
+    pub staff: bool,
+    pub reload_pending: bool,
+    pub reload_message: Option<(Key, bool)>,
+}
+
+#[derive(Default)]
+pub struct BarActions {
+    pub query_changed: bool,
+    pub department_changed: bool,
+    pub reload: bool,
+}
+
+pub fn bar(ui: &mut Ui, lang: Lang, view: Bar<'_>) -> BarActions {
+    let Bar {
+        query,
+        focus,
+        departments,
+        department,
+        staff,
+        reload_pending,
+        reload_message,
+    } = view;
     egui::Panel::top("search")
         .resizable(false)
         .frame(
@@ -25,7 +49,7 @@ pub fn bar(ui: &mut Ui, lang: Lang, query: &mut String, focus: bool) -> bool {
         )
         .show(ui, |ui| {
             let focused = focus || ui.ctx().memory(|memory| memory.has_focus(input_id()));
-            Frame::new()
+            let query_changed = Frame::new()
                 .fill(theme::ELEVATED)
                 .stroke(Stroke::new(
                     1.0,
@@ -67,15 +91,63 @@ pub fn bar(ui: &mut Ui, lang: Lang, query: &mut String, focus: bool) -> bool {
                     .inner
                 })
                 .inner
+                .changed();
+            let mut actions = BarActions {
+                query_changed,
+                ..Default::default()
+            };
+            if !departments.is_empty() || staff {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if staff {
+                        actions.reload = ui
+                            .add_enabled(
+                                !reload_pending,
+                                egui::Button::new(t(lang, Key::ReloadIndex)),
+                            )
+                            .clicked();
+                    }
+                    ScrollArea::horizontal()
+                        .id_salt("departments")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        department.is_none(),
+                                        t(lang, Key::AllDepartments),
+                                    )
+                                    .clicked()
+                                    && department.is_some()
+                                {
+                                    *department = None;
+                                    actions.department_changed = true;
+                                }
+                                for name in departments {
+                                    let selected = department.as_ref() == Some(name);
+                                    if ui.selectable_label(selected, name).clicked() && !selected {
+                                        *department = Some(name.clone());
+                                        actions.department_changed = true;
+                                    }
+                                }
+                            });
+                        });
+                });
+            }
+            if let Some((message, error)) = reload_message {
+                ui.colored_label(
+                    if error { theme::ERROR } else { theme::MUTED },
+                    t(lang, message),
+                );
+            }
+            actions
         })
         .inner
-        .changed()
 }
 
 #[derive(Default)]
 pub struct ListActions {
     pub selected: Option<usize>,
-    pub visible: Range<usize>,
+    pub pin: Option<String>,
     pub retry: bool,
 }
 
@@ -86,6 +158,7 @@ pub fn results(
     recent: bool,
     selected: Option<usize>,
     scroll_to: Option<usize>,
+    pins: &[String],
 ) -> ListActions {
     let width = (ui.available_width() * 0.38).round();
     egui::Panel::left("results")
@@ -120,7 +193,7 @@ pub fn results(
                     }
                 }
                 Load::Ready(rows) if !rows.is_empty() => {
-                    rows_view(ui, lang, rows, selected, scroll_to)
+                    rows_view(ui, lang, rows, selected, scroll_to, pins)
                 }
                 _ => {
                     let key = if recent {
@@ -142,6 +215,7 @@ fn rows_view(
     rows: &[ResultRow],
     selected: Option<usize>,
     scroll_to: Option<usize>,
+    pins: &[String],
 ) -> ListActions {
     let row_height = 88.0;
     let mut area = ScrollArea::vertical()
@@ -160,13 +234,22 @@ fn rows_view(
     }
 
     area.show_rows(ui, row_height, rows.len(), |ui, range| {
-        let mut actions = ListActions {
-            visible: range.clone(),
-            ..Default::default()
-        };
+        let mut actions = ListActions::default();
         for index in range {
-            let response = row(ui, lang, &rows[index], selected == Some(index), row_height);
-            if response.clicked() {
+            let item = &rows[index];
+            let pinned = pins.contains(&item.meta.id);
+            let response = row(ui, lang, item, selected == Some(index), row_height);
+            let rect = Rect::from_min_size(
+                response.rect.right_top() + egui::vec2(-31.0, 4.0),
+                egui::vec2(27.0, 23.0),
+            );
+            let pin = ui
+                .place(rect, pin_button(pinned))
+                .on_hover_text(pin_label(lang, pinned));
+            pin.widget_info(|| WidgetInfo::labeled(Role::Button, true, pin_label(lang, pinned)));
+            if pin.clicked() {
+                actions.pin = Some(item.meta.id.clone());
+            } else if response.clicked() {
                 actions.selected = Some(index);
             }
         }
@@ -195,7 +278,7 @@ fn row(ui: &mut Ui, lang: Lang, row: &ResultRow, selected: bool, height: f32) ->
         row.meta.title.clone(),
         theme::medium(14.0),
         theme::TEXT,
-        width,
+        width - 24.0,
         1,
     );
     painter.galley(start, title, theme::TEXT);
@@ -255,4 +338,12 @@ fn line(
     let mut job = egui::text::LayoutJob::simple(text, font, color, width.max(1.0));
     job.wrap.max_rows = rows;
     ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+pub fn pin_button(pinned: bool) -> egui::Button<'static> {
+    egui::Button::new(if pinned { "\u{2605}" } else { "\u{2606}" }).frame(false)
+}
+
+pub fn pin_label(lang: Lang, pinned: bool) -> &'static str {
+    t(lang, if pinned { Key::Unpin } else { Key::Pin })
 }

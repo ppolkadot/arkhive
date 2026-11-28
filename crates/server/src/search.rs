@@ -27,6 +27,16 @@ const SNIPPET_LEAD: usize = 40;
 const ELLIPSIS: char = '\u{2026}';
 
 pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchResponse {
+    search_department(index, role, query, limit, None)
+}
+
+pub fn search_department(
+    index: &Index,
+    role: Role,
+    query: &str,
+    limit: usize,
+    department: Option<&str>,
+) -> SearchResponse {
     let query = query.trim();
     let tokens = query_tokens(query);
 
@@ -35,6 +45,7 @@ pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchRes
     } else {
         index
             .visible(role)
+            .filter(|doc| doc.in_department(department))
             .filter_map(|doc| score(doc, &tokens).map(|value| (value, doc)))
             .collect()
     };
@@ -152,6 +163,15 @@ fn is_fuzzy_match(token: &str, token_len: usize, word: &str) -> bool {
 }
 
 pub fn snippet(body: &str, tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        let mut chars = body.chars();
+        let head: String = chars.by_ref().take(SNIPPET_LEN - 1).collect();
+        let mut result = clean(&head);
+        if chars.next().is_some() {
+            result.push(ELLIPSIS);
+        }
+        return result;
+    }
     let chars: Vec<char> = body.chars().collect();
     let total = chars.len();
     let (normalized, offsets) = normalize_with_offsets(body);

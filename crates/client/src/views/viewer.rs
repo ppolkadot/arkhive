@@ -4,7 +4,13 @@ use shared::{AccessLevel, Document};
 
 use crate::i18n::{Key, Lang, date, t};
 use crate::theme;
-use crate::views::Load;
+use crate::views::{Load, search};
+
+pub enum Action {
+    None,
+    Retry,
+    Pin,
+}
 
 pub fn show(
     ui: &mut Ui,
@@ -12,7 +18,8 @@ pub fn show(
     load: &Load<Document>,
     cache: &mut CommonMarkCache,
     version: u64,
-) -> bool {
+    pinned: bool,
+) -> Action {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(theme::BG))
         .show(ui, |ui| match load {
@@ -20,31 +27,51 @@ pub fn show(
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new(t(lang, Key::SelectDocument)).color(theme::MUTED));
                 });
-                false
+                Action::None
             }
             Load::Loading => {
                 ui.centered_and_justified(|ui| {
                     ui.add(egui::Spinner::new().size(20.0).color(theme::ACCENT))
                         .on_hover_text(t(lang, Key::Loading));
                 });
-                false
+                Action::None
             }
             Load::Failed(error) => {
                 Frame::new()
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
                         ui.label(RichText::new(t(lang, error.key())).color(theme::ERROR));
-                        ui.button(t(lang, Key::Retry)).clicked()
+                        if ui.button(t(lang, Key::Retry)).clicked() {
+                            Action::Retry
+                        } else {
+                            Action::None
+                        }
                     })
                     .inner
             }
             Load::Ready(document) => {
+                let mut action = Action::None;
                 ScrollArea::vertical()
                     .id_salt(("document-body", version))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
                             ui.set_max_width(ui.available_width().min(760.0));
+                            ui.horizontal(|ui| {
+                                let pin = ui
+                                    .add(search::pin_button(pinned))
+                                    .on_hover_text(search::pin_label(lang, pinned));
+                                pin.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        search::pin_label(lang, pinned),
+                                    )
+                                });
+                                if pin.clicked() {
+                                    action = Action::Pin;
+                                }
+                            });
                             header(ui, lang, document);
                             ui.add_space(12.0);
                             ui.separator();
@@ -52,7 +79,7 @@ pub fn show(
                             CommonMarkViewer::new().show(ui, cache, &document.body);
                         });
                     });
-                false
+                action
             }
         })
         .inner

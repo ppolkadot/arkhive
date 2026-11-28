@@ -97,6 +97,14 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    pub fn require_staff(&self) -> Result<(), AppError> {
+        if self.role == Role::Staff {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
     pub fn session_info(&self) -> SessionInfo {
         SessionInfo {
             username: self.username.clone(),

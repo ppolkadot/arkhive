@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod documents;
 pub mod error;
 pub mod index;
 pub mod rate_limit;
@@ -25,6 +26,7 @@ use tracing::Level;
 
 use crate::auth::TokenService;
 use crate::config::{ConfigError, MIN_TOKEN_SECRET_BYTES, Secrets, ServerConfig};
+use crate::documents::DocumentStore;
 use crate::error::StartupError;
 use crate::index::Index;
 use crate::rate_limit::{RateLimiter, WINDOW};
@@ -37,7 +39,7 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct AppState {
     pub users: Arc<UserStore>,
-    pub index: Arc<Index>,
+    pub documents: Arc<DocumentStore>,
     pub tokens: Arc<TokenService>,
     pub limiter: Arc<RateLimiter>,
     pub allow_guest: bool,
@@ -46,14 +48,14 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         users: UserStore,
-        index: Index,
+        documents: DocumentStore,
         tokens: TokenService,
         limiter: RateLimiter,
         allow_guest: bool,
     ) -> AppState {
         AppState {
             users: Arc::new(users),
-            index: Arc::new(index),
+            documents: Arc::new(documents),
             tokens: Arc::new(tokens),
             limiter: Arc::new(limiter),
             allow_guest,
@@ -162,7 +164,13 @@ pub async fn prepare(config: &ServerConfig, secrets: Secrets) -> Result<Server, 
     Ok(Server {
         listener,
         tls,
-        state: AppState::new(users, index, tokens, limiter, config.allow_guest),
+        state: AppState::new(
+            users,
+            DocumentStore::new(config.documents_dir.clone(), index),
+            tokens,
+            limiter,
+            config.allow_guest,
+        ),
     })
 }
 
