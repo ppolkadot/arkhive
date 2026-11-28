@@ -43,3 +43,8 @@ dist/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Private
+.private/
+private-data/
+*.pdf
