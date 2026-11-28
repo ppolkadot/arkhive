@@ -11,6 +11,7 @@
   },
   "client": {
     "server_url": "https://localhost:8443",
-    "ca_path": "certs/ca.pem"
+    "ca_path": "certs/ca.pem",
+    "allow_guest_button": true
   }
 }

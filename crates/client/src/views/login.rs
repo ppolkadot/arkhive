@@ -10,7 +10,7 @@ use crate::theme;
 
 #[derive(Clone, Copy)]
 pub enum Submit {
-    Staff,
+    SignIn,
     Guest,
 }
 
@@ -40,6 +40,7 @@ pub struct View<'a> {
     pub error: Option<(Key, Option<&'a Path>)>,
     pub pending: bool,
     pub enabled: bool,
+    pub allow_guest_button: bool,
     pub focus: bool,
     pub icon: Option<&'a TextureHandle>,
 }
@@ -108,17 +109,18 @@ pub fn show(ctx: &Context, lang: Lang, view: View<'_>) -> Option<Submit> {
                             .fill(theme::ACCENT)
                             .stroke(Stroke::new(1.0, theme::ACCENT))
                             .min_size(egui::vec2(ui.available_width(), 32.0));
-                            let staff = ui.add_enabled(can_sign_in, primary).clicked()
+                            let sign_in = ui.add_enabled(can_sign_in, primary).clicked()
                                 || (enter && can_sign_in);
-                            let guest = ui
-                                .add_enabled(
-                                    view.enabled,
-                                    Button::new(t(lang, Key::ContinueAsGuest))
-                                        .min_size(egui::vec2(ui.available_width(), 32.0)),
-                                )
-                                .clicked();
-                            if staff {
-                                Some(Submit::Staff)
+                            let guest = view.allow_guest_button
+                                && ui
+                                    .add_enabled(
+                                        view.enabled,
+                                        Button::new(t(lang, Key::ContinueAsGuest))
+                                            .min_size(egui::vec2(ui.available_width(), 32.0)),
+                                    )
+                                    .clicked();
+                            if sign_in {
+                                Some(Submit::SignIn)
                             } else if guest {
                                 Some(Submit::Guest)
                             } else {
