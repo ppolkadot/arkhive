@@ -4,23 +4,64 @@
 
 Arkhive is a local-first internal knowledge platform written in Rust. Its desktop client searches and reads Markdown documents from a server your team controls.
 
-## Início rápido
+## Como executar
 
-No PowerShell, abra a pasta do projeto e execute os comandos abaixo. O servidor escuta em `127.0.0.1` por padrão. O certgen cria os certificados e grava o segredo em `.env`.
+O Arkhive tem duas partes. O servidor guarda os documentos e o aplicativo faz as buscas. Abra sempre o servidor primeiro e deixe a janela dele aberta enquanto usa o aplicativo.
+
+### Opção 1: instalador para Windows
+
+1. Abra a página [Releases](https://github.com/ppolkadot/arkhive/releases/latest) e baixe o arquivo `arkhive-setup` da versão mais recente.
+2. Execute o arquivo. Se o Windows mostrar o aviso do SmartScreen, clique em Mais informações e depois em Executar assim mesmo.
+3. Escolha Instalação completa e conclua a instalação. Não é preciso ser administrador.
+4. No menu Iniciar, abra Arkhive Server. Uma janela preta vai aparecer. Não feche essa janela.
+5. No menu Iniciar, abra Arkhive.
+6. Entre com uma das contas abaixo.
+
+### Opção 2: pelo código fonte
+
+Instale o Rust 1.99 ou mais recente com as ferramentas de build do Visual Studio (C++ e Windows SDK). Depois abra o PowerShell na pasta do projeto.
+
+1. Prepare a configuração e os certificados. Isso só precisa ser feito uma vez.
 
 ```powershell
 Copy-Item config.example.json config.json
 cargo run -p certgen -- --out certs --env-file .env
+```
+
+2. Inicie o servidor e deixe essa janela aberta.
+
+```powershell
 cargo run -p server -- --config config.json
 ```
 
-Abra outro PowerShell na mesma pasta e inicie o cliente.
+3. Abra outra janela do PowerShell na mesma pasta e inicie o aplicativo.
 
 ```powershell
 cargo run -p client -- --config config.json
 ```
 
-Selecione PT na barra inferior. A conta `staff`, com a senha `Arkhive@Staff2026`, acessa a coleção inteira. A conta `visitor`, com a senha `Arkhive@Visitor2026`, acessa apenas documentos públicos. O botão Continuar como visitante abre uma sessão pública sem senha.
+A primeira compilação pode levar alguns minutos.
+
+### Contas de acesso
+
+| Usuário | Senha | Acesso |
+| --- | --- | --- |
+| `staff` | `Arkhive@Staff2026` | Todos os documentos |
+| `visitor` | `Arkhive@Visitor2026` | Apenas documentos públicos |
+
+O botão Continuar como visitante entra sem senha e mostra apenas documentos públicos. Para trocar o idioma, clique em PT ou EN na barra inferior.
+
+### Como usar
+
+Digite um termo na barra de busca, por exemplo `caixa` ou `ferias`. A busca aceita palavras sem acento e pequenos erros de digitação. Use as setas para escolher um resultado e Enter para abrir. Ctrl+K volta para a busca. O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor está protegida.
+
+Para ver a diferença entre as contas, busque `salarios`. A conta `staff` encontra o documento interno de faixas salariais e a conta `visitor` não encontra nada.
+
+### Problemas comuns
+
+1. Desconectado na barra inferior: o servidor não está aberto. Abra Arkhive Server ou rode o passo 2 da opção 2 e tente de novo.
+2. A janela do servidor fecha logo ao abrir: rode o certgen novamente (passo 1 da opção 2) ou reinstale com Instalação completa.
+3. Nome de usuário ou senha incorretos: confira as maiúsculas da senha. Depois de muitas tentativas seguidas, espere um minuto.
 
 Troque as senhas fornecidas antes de usar o sistema com documentos privados.
 
