@@ -1,23 +1,29 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::{post, put};
+use axum::body::Body;
+use axum::extract::{Multipart, State, multipart::MultipartRejection};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use shared::api::{DOCUMENTS, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS};
-use shared::{Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role};
+use shared::api::{
+    DOCUMENTS, FILES, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS,
+};
+use shared::{AttachmentInfo, Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role};
 use std::sync::{Arc, RwLock};
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
+use tokio_util::io::ReaderStream;
 
 use crate::auth::{AuthUser, StaffUser};
 use crate::error::AppError;
 use crate::index::{Index, IndexError, normalize, parse_document};
 use crate::routes::{ApiJson, ApiPath};
 use crate::users::UserStore;
-use crate::{AppState, atomic};
+use crate::{AppState, atomic, attachments};
 
 pub struct DocumentStore {
     dir: PathBuf,
@@ -39,6 +45,14 @@ impl DocumentStore {
             .read()
             .expect("document index lock poisoned")
             .clone()
+    }
+
+    fn require_attachment_parent(&self, role: Role, id: &str) -> Result<(), AppError> {
+        if attachments::valid_document_id(id) && self.snapshot().get(role, id).is_some() {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
 
     fn publish(&self, index: Index) {
@@ -71,7 +85,7 @@ impl DocumentStore {
             require_current_staff(&users, &actor)?;
             let mut index = Index::load_dir(&store.dir)
                 .map_err(|error| AppError::internal(format!("cannot index documents: {error}")))?;
-            let (id, path, replace) = match target {
+            let (id, path, replace, previous_review_due) = match target {
                 Some((id, expected)) => {
                     let (document, path) = index.source(&id).ok_or(AppError::NotFound)?;
                     if document.revision != expected {
@@ -79,7 +93,7 @@ impl DocumentStore {
                             "Document revision has changed".to_owned(),
                         ));
                     }
-                    (id, path.to_owned(), true)
+                    (id, path.to_owned(), true, document.meta.review_due)
                 }
                 None => {
                     let id = slug(&draft.title);
@@ -87,7 +101,7 @@ impl DocumentStore {
                         return Err(AppError::Conflict("Document ID already exists".to_owned()));
                     }
                     let path = store.dir.join(format!("{id}.md"));
-                    (id, path, false)
+                    (id, path, false, None)
                 }
             };
             let meta = DocumentMeta {
@@ -97,6 +111,7 @@ impl DocumentStore {
                 tags: draft.tags,
                 access: draft.access,
                 updated: Utc::now().date_naive(),
+                review_due: draft.review_due.unwrap_or(previous_review_due),
             };
             let text = format!(
                 "---\n{}\n---\n{}",
@@ -112,6 +127,9 @@ impl DocumentStore {
             require_current_staff(&users, &actor)?;
             atomic::commit(temp, &path, replace).map_err(|error| file_error(&path, error))?;
             store.publish(index);
+            if !replace {
+                tracing::info!(target: "audit", actor = %actor.username, doc = %document.meta.id, action = "create");
+            }
             Ok(document)
         })
         .await
@@ -155,6 +173,104 @@ pub(crate) fn write_routes() -> Router<AppState> {
     Router::new()
         .route(DOCUMENTS, post(create))
         .route(&format!("{DOCUMENTS}/{{id}}"), put(update))
+}
+
+pub(crate) fn file_routes() -> Router<AppState> {
+    let route = format!("{DOCUMENTS}/{{id}}/{FILES}");
+    Router::new()
+        .route(&route, get(list_files).post(upload_file))
+        .route(
+            &format!("{route}/{{name}}"),
+            get(download_file).delete(delete_file),
+        )
+}
+
+async fn list_files(
+    actor: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Vec<AttachmentInfo>>, AppError> {
+    state.documents.require_attachment_parent(actor.role, &id)?;
+    tokio::task::spawn_blocking(move || attachments::list(&state.documents.dir, &id))
+        .await
+        .map_err(|error| AppError::internal(format!("attachment task failed: {error}")))?
+        .map(Json)
+}
+
+async fn upload_file(
+    StaffUser(actor): StaffUser,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<(StatusCode, Json<AttachmentInfo>), AppError> {
+    state
+        .documents
+        .require_attachment_parent(Role::Staff, &id)?;
+    let multipart = multipart.map_err(|_| AppError::bad_request("Malformed attachment upload"))?;
+    let (name, bytes) = attachments::read_upload(multipart).await?;
+    let file = state
+        .documents
+        .write(move |store| {
+            require_current_staff(&state.users, &actor)?;
+            store.require_attachment_parent(Role::Staff, &id)?;
+            let file = attachments::store(&store.dir, &id, &name, &bytes, || {
+                require_current_staff(&state.users, &actor)
+            })?;
+            tracing::info!(target: "audit", actor = %actor.username, doc = %id, action = "upload");
+            Ok(file)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(file)))
+}
+
+async fn download_file(
+    actor: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    state.documents.require_attachment_parent(actor.role, &id)?;
+    let actor_id = actor.username;
+    let checked = name.clone();
+    let (path, len) = tokio::task::spawn_blocking(move || {
+        let found = attachments::download(&state.documents.dir, &id, &checked)?;
+        tracing::info!(target: "access", actor = %actor_id, doc = %id, action = "download");
+        Ok::<_, AppError>(found)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("attachment task failed: {error}")))??;
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .map_err(|_| AppError::NotFound)?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| AppError::internal(format!("cannot open attachment: {error}")))?;
+    let body = Body::from_stream(ReaderStream::new(file.take(len)));
+    let headers = [
+        (header::CONTENT_DISPOSITION, disposition),
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        ),
+        (header::CONTENT_LENGTH, HeaderValue::from(len)),
+    ];
+    Ok((headers, body))
+}
+
+async fn delete_file(
+    StaffUser(actor): StaffUser,
+    State(state): State<AppState>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    state
+        .documents
+        .write(move |store| {
+            require_current_staff(&state.users, &actor)?;
+            store.require_attachment_parent(Role::Staff, &id)?;
+            attachments::delete(&store.dir, &id, &name)?;
+            tracing::info!(target: "audit", actor = %actor.username, doc = %id, action = "delete");
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create(

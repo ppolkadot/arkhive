@@ -206,3 +206,77 @@ async fn refused_connection_maps_to_its_own_error() {
     assert_eq!(error, NetError::ConnectionRefused);
     assert_eq!(error.key(), Key::ConnectionRefused);
 }
+
+#[tokio::test]
+async fn forbidden_request_leaves_the_session_usable() {
+    let fixture = Fixture::start().await;
+    let api = fixture.api();
+    let session = api.guest().await.unwrap();
+    assert_eq!(
+        api.reload(&session.token).await,
+        Err(NetError::Api(ErrorCode::Forbidden))
+    );
+    assert_eq!(api.documents(&session.token).await.unwrap().len(), 1);
+    assert_eq!(
+        api.documents("invalid-token").await.unwrap_err(),
+        NetError::Api(ErrorCode::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn attachment_transfers_keep_access_rules_and_existing_files_on_error() {
+    let fixture = Fixture::start().await;
+    let api = fixture.api();
+    let staff = api.login(STAFF, PASSWORD).await.unwrap();
+    let guest = api.guest().await.unwrap();
+    let source = fixture.dir.path().join("Relação.TXT");
+    let destination = fixture.dir.path().join("saved.txt");
+    fs::write(&source, "Receiving checklist").unwrap();
+    fs::write(&destination, "Previous contents").unwrap();
+
+    let ready = api.upload(&staff.token, "welcome", &source).await.unwrap();
+    assert_eq!(ready.name, "relacao.txt");
+    assert_eq!(ready.size, 19);
+    assert_eq!(
+        api.attachments(&guest.token, "welcome").await.unwrap(),
+        vec![ready.clone()]
+    );
+    assert_eq!(
+        api.upload(&guest.token, "welcome", &source)
+            .await
+            .unwrap_err(),
+        NetError::Api(ErrorCode::Forbidden)
+    );
+
+    assert_eq!(
+        api.download(&guest.token, "welcome", "missing.txt", &destination)
+            .await,
+        Err(NetError::Api(ErrorCode::NotFound))
+    );
+    assert_eq!(
+        fs::read_to_string(&destination).unwrap(),
+        "Previous contents"
+    );
+    api.download(&guest.token, "welcome", &ready.name, &destination)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&destination).unwrap(),
+        "Receiving checklist"
+    );
+
+    assert_eq!(
+        api.delete_attachment(&guest.token, "welcome", &ready.name)
+            .await,
+        Err(NetError::Api(ErrorCode::Forbidden))
+    );
+    api.delete_attachment(&staff.token, "welcome", &ready.name)
+        .await
+        .unwrap();
+    assert!(
+        api.attachments(&guest.token, "welcome")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

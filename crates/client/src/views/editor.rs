@@ -3,7 +3,7 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use shared::api::{
     MAX_DEPARTMENT_NAME, MAX_DOCUMENT_REQUEST_BYTES, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS,
 };
-use shared::{AccessLevel, Document, DocumentDraft, DocumentUpdate, ErrorCode};
+use shared::{AccessLevel, Document, DocumentDraft, DocumentUpdate, ErrorCode, parse_iso_date};
 
 use crate::i18n::{Key, Lang, t};
 use crate::net::{DocumentSave, NetError};
@@ -29,6 +29,7 @@ struct Fields {
     department: String,
     tags: String,
     access: AccessLevel,
+    review_due: String,
     body: String,
 }
 
@@ -55,6 +56,11 @@ impl Dialog {
                     department: document.meta.department.clone(),
                     tags: document.meta.tags.join("\n"),
                     access: document.meta.access,
+                    review_due: document
+                        .meta
+                        .review_due
+                        .map(|date| date.to_string())
+                        .unwrap_or_default(),
                     body: document.body.clone(),
                 },
             ),
@@ -65,6 +71,7 @@ impl Dialog {
                     department: String::new(),
                     tags: String::new(),
                     access: AccessLevel::Internal,
+                    review_due: String::new(),
                     body: String::new(),
                 },
             ),
@@ -225,6 +232,13 @@ impl Dialog {
             &mut fields.department,
             MAX_DEPARTMENT_NAME,
         );
+        let label = ui.label(t(lang, Key::ReviewDate));
+        ui.add(
+            TextEdit::singleline(&mut fields.review_due)
+                .hint_text("YYYY-MM-DD")
+                .desired_width(130.0),
+        )
+        .labelled_by(label.id);
         let tags = ui.label(t(lang, Key::Tags));
         ui.add(
             TextEdit::multiline(&mut fields.tags)
@@ -276,7 +290,14 @@ impl Dialog {
             self.error = Some(Key::DocumentFields);
             return None;
         }
+        let entered = fields.review_due.trim();
+        let review_due = parse_iso_date(entered);
+        if !entered.is_empty() && review_due.is_none() {
+            self.error = Some(Key::DocumentFields);
+            return None;
+        }
         let draft = DocumentDraft {
+            review_due: Some(review_due),
             title: fields.title.clone(),
             department: fields.department.clone(),
             tags,

@@ -1,8 +1,10 @@
 pub mod app;
 pub mod config;
+mod dialog;
 pub mod i18n;
 mod icons;
 pub mod net;
+mod print;
 pub mod state;
 mod theme;
 mod views;
