@@ -581,6 +581,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tab_focus_stays_inside_the_modal() {
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut ids = Vec::new();
+            let mut background = None;
+            run(&ctx, events, |ui| {
+                background = Some(ui.add(egui::Button::new("Background")).id);
+                modal(Id::unique("test-modal")).show(ui.ctx(), |ui| {
+                    ids.push(ui.add(egui::Button::new("First")).id);
+                    ids.push(ui.add(egui::Button::new("Second")).id);
+                });
+            });
+            (ctx.memory(|memory| memory.focused()), background, ids)
+        };
+
+        let (_, background, ids) = frame(vec![]);
+        let first = ids[0];
+        let second = ids[1];
+        assert_ne!(first, background.unwrap());
+
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let (focused, _, _) = frame(vec![key_press(EguiKey::Tab)]);
+            if let Some(id) = focused {
+                assert!(ids.contains(&id), "focus left the modal: {id:?}");
+                seen.push(id);
+            }
+        }
+        assert!(seen.contains(&first) && seen.contains(&second), "{seen:?}");
+    }
+
+    #[test]
     fn reduced_motion_zeroes_animation_and_scroll_time() {
         let ctx = egui::Context::default();
         apply(&ctx);

@@ -166,7 +166,8 @@ fn clear_button(ui: &mut Ui, lang: Lang) -> egui::Response {
 fn new_document_button(ui: &mut Ui, lang: Lang) -> bool {
     let text = t(lang, Key::NewDocument);
     let label = icons::label(icons::NEW, text, theme::text::UI, theme::BG);
-    let response = theme::primary_button(ui, label, true);
+    let tip = format!("{} ({})", text, t(lang, Key::NewShortcut));
+    let response = theme::primary_button(ui, label, true).on_hover_text(tip);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
     response.clicked()
 }

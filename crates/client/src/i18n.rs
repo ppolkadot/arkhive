@@ -54,8 +54,8 @@ translations! {
     SearchShortcut => "Ctrl+K", "Ctrl+K";
     Recent => "Recent documents", "Documentos recentes";
     Results => "Search results", "Resultados da busca";
-    NoDocuments => "No documents available.", "Nenhum documento disponível.";
-    NoResults => "No documents match your search.", "Nenhum documento corresponde à busca.";
+    NoDocuments => "No documents available", "Nenhum documento disponível";
+    NoResults => "No documents match your search", "Nenhum documento corresponde à busca";
     SelectDocument => "Select a document", "Selecione um documento";
     HintBrowse => "Browse results", "Navegar pelos resultados";
     HintOpen => "Open document", "Abrir documento";
@@ -72,12 +72,12 @@ translations! {
     ReviewDate => "Review date", "Data de revisão";
     Overdue => "Overdue", "Vencida";
     CopyReference => "Copy reference", "Copiar referência";
-    ReferenceCopied => "Reference copied.", "Referência copiada.";
+    ReferenceCopied => "Reference copied", "Referência copiada";
     Print => "Print", "Imprimir";
     Attach => "Attach file", "Anexar arquivo";
     Files => "Attachments", "Anexos";
     SupportedFiles => "Supported files", "Arquivos aceitos";
-    EmptyFiles => "No attachments.", "Sem anexos.";
+    EmptyFiles => "No attachments", "Sem anexos";
     PublicAttachments => "Visitors can download these files.", "Visitantes podem baixar estes arquivos.";
     SaveAttachment => "Save as", "Salvar como";
     DeleteAttachment => "Delete", "Excluir";
@@ -86,11 +86,11 @@ translations! {
     SavingFile => "Saving", "Salvando";
     DeletingFile => "Deleting", "Excluindo";
     WaitingForDialog => "Waiting for file dialog", "Aguardando a janela de arquivos";
-    AttachmentUploaded => "File attached.", "Arquivo anexado.";
-    AttachmentSaved => "File saved.", "Arquivo salvo.";
-    AttachmentDeleted => "Attachment deleted.", "Anexo excluído.";
-    AttachmentTooLarge => "Attachments can be up to 10 MiB.", "Cada anexo pode ter até 10 MiB.";
-    AttachmentIo => "Could not read or save the file.", "Não foi possível ler ou salvar o arquivo.";
+    AttachmentUploaded => "File attached", "Arquivo anexado";
+    AttachmentSaved => "File saved", "Arquivo salvo";
+    AttachmentDeleted => "Attachment deleted", "Anexo excluído";
+    AttachmentTooLarge => "Attachments can be up to 10 MiB", "Cada anexo pode ter até 10 MiB";
+    AttachmentIo => "Could not read or save the file", "Não foi possível ler ou salvar o arquivo";
     PrintFailed => "Could not prepare the print page.", "Não foi possível preparar a página para impressão.";
     Verified => "TLS 1.3 verified", "TLS 1.3 verificado";
     NotSignedIn => "Not signed in", "Sessão não iniciada";
@@ -106,6 +106,7 @@ translations! {
     Forbidden => "You do not have permission for this action.", "Você não tem permissão para esta ação.";
     Conflict => "The request conflicts with current data.", "A solicitação entra em conflito com os dados atuais.";
     NewDocument => "New document", "Novo documento";
+    NewShortcut => "Ctrl+N", "Ctrl+N";
     EditDocument => "Edit document", "Editar documento";
     EditShortcut => "Ctrl+E", "Ctrl+E";
     DocumentTitle => "Title", "Título";
@@ -137,7 +138,7 @@ translations! {
     TagTooLong => "Each tag can have up to 40 characters", "Cada marcador pode ter até 40 caracteres";
     InternalDocument => "Guest accounts cannot read internal documents.", "Contas de visitante não leem documentos internos.";
     DocumentSize => "The document exceeds the 1 MiB request limit.", "O documento excede o limite de 1 MiB da solicitação.";
-    DocumentSaved => "Document saved.", "Documento salvo.";
+    DocumentSaved => "Document saved", "Documento salvo";
     Profile => "Profile", "Perfil";
     Users => "Manage accounts", "Gerenciar contas";
     NewUser => "New account", "Nova conta";
@@ -163,7 +164,7 @@ translations! {
     LastAdmin => "At least one active admin is required.", "É necessário manter pelo menos um administrador ativo.";
     DuplicateUser => "That username is already in use.", "Esse nome de usuário já está em uso.";
     DefaultPassword => "A bundled account still uses its default password.", "Uma conta incluída ainda usa a senha padrão.";
-    NoAccounts => "No accounts.", "Nenhuma conta.";
+    NoAccounts => "No accounts", "Nenhuma conta";
     UsernameRules => "3 to 32 ASCII letters, digits, dots, hyphens or underscores", "3 a 32 letras ASCII, números, pontos, hífens ou sublinhados";
     NameRules => "1 to 60 characters", "1 a 60 caracteres";
     PasswordRules => "10 to 128 characters", "10 a 128 caracteres";
@@ -186,7 +187,7 @@ translations! {
     ResetConfirm => "Resetting the password ends this account's active sessions.", "Redefinir a senha encerra as sessões ativas desta conta.";
     AllDepartments => "All", "Todos";
     ReloadIndex => "Reload", "Recarregar";
-    IndexReloaded => "Documents reloaded.", "Documentos recarregados.";
+    IndexReloaded => "Documents reloaded", "Documentos recarregados";
     Pin => "Pin document", "Fixar documento";
     Unpin => "Unpin document", "Desafixar documento";
     PinnedTip => "Pinned. Click to unpin", "Fixado. Clique para desafixar";
@@ -198,7 +199,7 @@ translations! {
     MoreDepartments => "More", "Mais";
     PayloadTooLarge => "The request exceeds the size limit.", "A solicitação excede o limite de tamanho.";
     UnsupportedAttachmentType => "Unsupported file type. Use PNG, JPG, JPEG, PDF, TXT or CSV.", "Tipo de arquivo não aceito. Use PNG, JPG, JPEG, PDF, TXT ou CSV.";
-    AttachmentLimitReached => "This document already has 10 attachments.", "Este documento já tem 10 anexos.";
+    AttachmentLimitReached => "This document already has 10 attachments", "Este documento já tem 10 anexos";
     BadRequest => "The server rejected the request.", "O servidor rejeitou a solicitação.";
     RateLimited => "Too many requests. Try again in a moment.", "Muitas solicitações. Tente novamente em instantes.";
     ServerError => "The server could not complete the request.", "O servidor não conseguiu concluir a solicitação.";
