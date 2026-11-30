@@ -65,32 +65,38 @@ pub async fn start() -> TestServer {
 }
 
 pub async fn start_with(options: Options) -> TestServer {
-    start_configured(options, true, vec![]).await
+    start_configured(options, true, vec![], None).await
 }
 
 pub async fn start_release(allow_guest: bool) -> TestServer {
-    let records = [
-        (ADMIN_USER, ADMIN_PASSWORD, true),
-        (EDITOR_USER, EDITOR_PASSWORD, false),
-    ]
-    .into_iter()
-    .map(|(username, password, admin)| UserRecord {
+    let records = vec![
+        record(ADMIN_USER, ADMIN_PASSWORD, Role::Staff, true),
+        record(EDITOR_USER, EDITOR_PASSWORD, Role::Staff, false),
+    ];
+    start_configured(Options::default(), allow_guest, records, None).await
+}
+
+pub fn record(username: &str, password: &str, role: Role, admin: bool) -> UserRecord {
+    UserRecord {
         username: username.to_owned(),
         display_name: username.to_owned(),
-        role: Role::Staff,
+        role,
         admin,
         disabled: false,
         session_epoch: 0,
         password_hash: hash_password(password).unwrap(),
-    })
-    .collect();
-    start_configured(Options::default(), allow_guest, records).await
+    }
+}
+
+pub async fn start_with_accounts(records: Vec<UserRecord>, env_accounts: &str) -> TestServer {
+    start_configured(Options::default(), true, records, Some(env_accounts)).await
 }
 
 async fn start_configured(
     options: Options,
     allow_guest: bool,
     records: Vec<UserRecord>,
+    env_accounts: Option<&str>,
 ) -> TestServer {
     install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
@@ -138,6 +144,12 @@ async fn start_configured(
         env_users,
     };
 
+    let secrets = if let Some(accounts) = env_accounts {
+        let encoded = hex::encode(TOKEN_SECRET);
+        Secrets::parse(Some(&encoded), Some(accounts)).unwrap()
+    } else {
+        secrets
+    };
     let running = server::prepare(&config, secrets).await.unwrap();
     let address = running.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();

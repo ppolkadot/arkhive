@@ -302,9 +302,10 @@ fn default_passwords_in_use(users: &Users) -> Vec<&'static str> {
         .into_iter()
         .filter(|(username, password)| {
             users.get(*username).is_some_and(|entry| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), entry.password_hash.as_str())
-                    .is_ok()
+                !entry.user.disabled
+                    && Argon2::default()
+                        .verify_password(password.as_bytes(), entry.password_hash.as_str())
+                        .is_ok()
             })
         })
         .map(|(username, _)| username)
@@ -409,6 +410,18 @@ mod tests {
             role,
             display_name: "Env User".to_owned(),
         }
+    }
+
+    #[test]
+    fn counts_only_enabled_bundled_logins_using_original_passwords() {
+        let mut staff = record(BUNDLED_LOGINS[0].0, BUNDLED_LOGINS[0].1, Role::Staff);
+        let visitor = record(BUNDLED_LOGINS[1].0, "rotated-password", Role::Guest);
+        let enabled = UserStore::build(vec![staff.clone(), visitor.clone()], vec![]).unwrap();
+        assert_eq!(default_passwords_in_use(&enabled.snapshot()), ["staff"]);
+
+        staff.disabled = true;
+        let disabled = UserStore::build(vec![staff, visitor], vec![]).unwrap();
+        assert!(default_passwords_in_use(&disabled.snapshot()).is_empty());
     }
 
     #[test]
