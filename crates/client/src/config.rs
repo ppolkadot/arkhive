@@ -9,6 +9,13 @@ use crate::i18n::Key;
 pub struct ClientConfig {
     pub server_url: String,
     pub ca_path: PathBuf,
+    pub locale: Option<String>,
+    #[serde(default = "guest_button_default")]
+    pub allow_guest_button: bool,
+}
+
+fn guest_button_default() -> bool {
+    true
 }
 
 #[derive(Debug)]
@@ -53,6 +60,8 @@ impl ClientConfig {
         Ok(Self {
             server_url: "https://localhost:8443".into(),
             ca_path: exe_dir.join("certs/ca.pem"),
+            locale: None,
+            allow_guest_button: guest_button_default(),
         })
     }
 
@@ -93,6 +102,8 @@ mod tests {
         let config = ClientConfig::load(Some(&explicit), &working, &executable).unwrap();
         assert_eq!(config.server_url, "https://explicit:8443");
         assert_eq!(config.ca_path, custom.join("pki/root.pem"));
+        assert!(config.allow_guest_button);
+        assert_eq!(config.locale, None);
         let config = ClientConfig::load(None, &working, &executable).unwrap();
         assert_eq!(config.server_url, "https://working:8443");
         assert_eq!(config.ca_path, working.join("pki/root.pem"));
@@ -104,6 +115,7 @@ mod tests {
         let config = ClientConfig::load(None, &working, &executable).unwrap();
         assert_eq!(config.server_url, "https://localhost:8443");
         assert_eq!(config.ca_path, executable.join("certs/ca.pem"));
+        assert!(config.allow_guest_button);
     }
 
     #[test]
@@ -129,12 +141,17 @@ mod tests {
         fs::write(
             &path,
             serde_json::json!({
-                "client": { "server_url": "https://localhost:8443", "ca_path": ca }
+                "client": {
+                    "server_url": "https://localhost:8443", "ca_path": ca,
+                    "allow_guest_button": false, "locale": "pt-BR"
+                }
             })
             .to_string(),
         )
         .unwrap();
         let config = ClientConfig::load(None, dir.path(), dir.path()).unwrap();
         assert_eq!(config.ca_path, ca);
+        assert!(!config.allow_guest_button);
+        assert_eq!(config.locale.as_deref(), Some("pt-BR"));
     }
 }

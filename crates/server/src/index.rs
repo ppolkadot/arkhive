@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use shared::{Document, DocumentMeta, Role};
+use shared::{Document, DocumentListItem, DocumentMeta, Role};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -47,16 +47,22 @@ pub enum IndexError {
 
 pub(crate) struct IndexedDoc {
     pub(crate) document: Document,
-    pub(crate) title_words: Vec<String>,
+    source: Option<PathBuf>,
+    pub(crate) title_words: HashSet<String>,
     pub(crate) tag_words: HashSet<String>,
     pub(crate) department_words: HashSet<String>,
     pub(crate) body_terms: HashMap<String, u32>,
+    preview: String,
 }
 
 impl IndexedDoc {
-    fn new(document: Document) -> IndexedDoc {
+    pub(crate) fn in_department(&self, department: Option<&str>) -> bool {
+        department.is_none_or(|name| name == self.document.meta.department)
+    }
+
+    fn new(document: Document, source: Option<PathBuf>) -> IndexedDoc {
         let meta = &document.meta;
-        let title_words = tokenize(&normalize(&meta.title));
+        let title_words = tokenize(&normalize(&meta.title)).into_iter().collect();
         let tag_words = meta
             .tags
             .iter()
@@ -67,8 +73,11 @@ impl IndexedDoc {
         for term in tokenize(&normalize(&document.body)) {
             *body_terms.entry(term).or_insert(0) += 1;
         }
+        let preview = crate::search::snippet(&document.body, &[]);
         IndexedDoc {
             document,
+            source,
+            preview,
             title_words,
             tag_words,
             department_words,
@@ -128,7 +137,7 @@ impl Index {
                 path: path.clone(),
                 source,
             })?;
-            sources.push((path.display().to_string(), document));
+            sources.push((Some(path), document));
         }
         Index::from_sources(sources)
     }
@@ -136,16 +145,19 @@ impl Index {
     pub fn from_documents(documents: Vec<Document>) -> Result<Index, IndexError> {
         let sources = documents
             .into_iter()
-            .map(|document| (document.meta.id.clone(), document))
+            .map(|document| (None, document))
             .collect();
         Index::from_sources(sources)
     }
 
-    fn from_sources(sources: Vec<(String, Document)>) -> Result<Index, IndexError> {
+    fn from_sources(sources: Vec<(Option<PathBuf>, Document)>) -> Result<Index, IndexError> {
         let mut index = Index::default();
         let mut origins: HashMap<String, String> = HashMap::new();
-        for (origin, document) in sources {
+        for (source, document) in sources {
             let id = document.meta.id.clone();
+            let origin = source
+                .as_ref()
+                .map_or_else(|| id.clone(), |path| path.display().to_string());
             if let Some(first) = origins.get(&id) {
                 return Err(IndexError::DuplicateId {
                     id,
@@ -154,7 +166,7 @@ impl Index {
                 });
             }
             origins.insert(id, origin);
-            index.docs.push(IndexedDoc::new(document));
+            index.docs.push(IndexedDoc::new(document, source));
         }
         Ok(index)
     }
@@ -173,10 +185,48 @@ impl Index {
             .filter(move |doc| role.can_read(doc.document.meta.access))
     }
 
+    pub fn departments(&self, role: Role) -> Vec<String> {
+        self.visible(role)
+            .map(|doc| doc.document.meta.department.clone())
+            .filter(|department| !department.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn list_items(&self, role: Role, department: Option<&str>) -> Vec<DocumentListItem> {
+        let mut items: Vec<_> = self
+            .visible(role)
+            .filter(|doc| doc.in_department(department))
+            .map(|doc| DocumentListItem {
+                meta: doc.document.meta.clone(),
+                snippet: Some(doc.preview.clone()).filter(|text| !text.is_empty()),
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.meta
+                .updated
+                .cmp(&a.meta.updated)
+                .then_with(|| a.meta.id.cmp(&b.meta.id))
+        });
+        items
+    }
+
     pub fn get(&self, role: Role, id: &str) -> Option<&Document> {
         self.visible(role)
             .find(|doc| doc.document.meta.id == id)
             .map(|doc| &doc.document)
+    }
+
+    pub(crate) fn source(&self, id: &str) -> Option<(&Document, &Path)> {
+        let entry = self.docs.iter().find(|doc| doc.document.meta.id == id)?;
+        Some((&entry.document, entry.source.as_deref()?))
+    }
+
+    pub(crate) fn put(&mut self, document: Document, path: PathBuf) {
+        self.docs
+            .retain(|entry| entry.document.meta.id != document.meta.id);
+        self.docs.push(IndexedDoc::new(document, Some(path)));
     }
 
     pub fn list(&self, role: Role) -> Vec<DocumentMeta> {
@@ -196,7 +246,12 @@ pub fn parse_document(text: &str) -> Result<Document, ParseError> {
     validate_meta(&meta)?;
     validate_date(front, &meta)?;
     let body = body.replace("\r\n", "\n");
-    Ok(Document { meta, body })
+    let revision = hex::encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()));
+    Ok(Document {
+        meta,
+        body,
+        revision,
+    })
 }
 
 fn split_front_matter(text: &str) -> Result<(&str, &str), ParseError> {
@@ -303,6 +358,7 @@ mod tests {
 
     fn document(id: &str, access: AccessLevel) -> Document {
         Document {
+            revision: String::new(),
             meta: DocumentMeta {
                 id: id.to_owned(),
                 title: format!("Title {id}"),
@@ -454,7 +510,7 @@ mod tests {
 
     #[test]
     fn good_ids_are_accepted() {
-        for id in ["a", "a1", "leave-policy", "2026-q1-report", "x-1-y-2"] {
+        for id in ["a", "a1", "leave-policy", "2026-q1-stock", "x-1-y-2"] {
             let meta = META.replace("leave-policy", id);
             assert!(parse_document(&doc_text(&meta, "x")).is_ok(), "{id:?}");
         }

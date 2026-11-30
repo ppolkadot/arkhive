@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -11,21 +11,66 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{ClientConfig, ConfigError};
 use crate::i18n::{Key, Lang, t};
-use crate::net::{Api, Command, Event, NetError, ResultRow, User, Worker};
+use crate::net::{
+    AccountsCommand, AccountsReply, Command, Event, NetError, ResultRow, User, Worker,
+};
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
 use crate::theme;
 use crate::views::status::Connection;
-use crate::views::{Load, login, search, status, viewer};
+use crate::views::{Load, accounts, editor, login, search, status, viewer};
 
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
-const PREVIEW_BATCH_SIZE: usize = 4;
+const MAX_PINS: usize = 128;
+const NOTICE_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
-    server_url: String,
-    username: String,
     lang: Lang,
+    #[serde(default)]
+    reduce_motion: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pins: BTreeMap<String, Vec<String>>,
+}
+
+fn startup_settings(
+    config: Option<&ClientConfig>,
+    storage: Option<&dyn eframe::Storage>,
+    system_lang: Lang,
+) -> (String, Preferences) {
+    let server = config.map_or_else(String::new, |config| config.server_url.clone());
+    let saved = storage.and_then(|storage| eframe::get_value::<Preferences>(storage, PREFERENCES));
+    let lang = config
+        .and_then(|config| config.locale.as_deref())
+        .map(|locale| Lang::from_locale(Some(locale)))
+        .or_else(|| saved.as_ref().map(|preferences| preferences.lang))
+        .unwrap_or(system_lang);
+    (
+        server,
+        Preferences {
+            lang,
+            reduce_motion: saved
+                .as_ref()
+                .is_some_and(|preferences| preferences.reduce_motion),
+            pins: saved.map_or_else(BTreeMap::new, |preferences| preferences.pins),
+        },
+    )
+}
+
+struct Notice {
+    key: Key,
+    error: bool,
+    expires: Option<Instant>,
+}
+
+impl Notice {
+    fn new(key: Key, error: bool) -> Self {
+        Self {
+            key,
+            error,
+            expires: (!error).then(|| Instant::now() + NOTICE_TIME),
+        }
+    }
 }
 
 struct Archive {
@@ -36,7 +81,10 @@ struct Archive {
     results: Load<Vec<ResultRow>>,
     result_seq: Sequence,
     debounce: Debounce,
-    previews_loading: bool,
+    department: Option<String>,
+    departments: Vec<String>,
+    reload_pending: bool,
+    reload_message: Option<Notice>,
     document: Load<Document>,
     document_id: Option<String>,
     document_seq: Sequence,
@@ -53,7 +101,10 @@ impl Default for Archive {
             results: Load::Empty,
             result_seq: Sequence::default(),
             debounce: Debounce::default(),
-            previews_loading: false,
+            department: None,
+            departments: Vec::new(),
+            reload_pending: false,
+            reload_message: None,
             document: Load::Empty,
             document_id: None,
             document_seq: Sequence::default(),
@@ -68,13 +119,21 @@ pub struct App {
     ca_path: PathBuf,
     preferences: Preferences,
     server: String,
+    username: String,
     password: Zeroizing<String>,
+    allow_guest_button: bool,
+    guest_availability: Option<(String, bool)>,
+    probed_server: Option<String>,
+    probe_due: Option<Instant>,
     login_error: Option<Key>,
     login_pending: bool,
     focus_login: bool,
     focus_search: bool,
     icon: Option<egui::TextureHandle>,
     user: Option<User>,
+    account: Option<accounts::Dialog>,
+    editor: Option<editor::Dialog>,
+    password_warning_dismissed: bool,
     connection: Connection,
     verified: bool,
     next_health: Option<Instant>,
@@ -125,9 +184,11 @@ impl App {
                 [icon.width as usize, icon.height as usize],
                 &icon.rgba,
             );
-            context
-                .egui_ctx
-                .load_texture("arkhive-mark", pixels, egui::TextureOptions::LINEAR)
+            context.egui_ctx.load_texture(
+                "arkhive-mark",
+                pixels,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            )
         });
         let (config, config_error) = match config {
             Ok(config) => (Some(config), None),
@@ -136,23 +197,11 @@ impl App {
         let ca_path = config
             .as_ref()
             .map_or_else(PathBuf::new, |config| config.ca_path.clone());
-        let defaults = Preferences {
-            server_url: String::new(),
-            username: String::new(),
-            lang,
-        };
-        let mut preferences: Preferences = context
-            .storage
-            .and_then(|storage| eframe::get_value(storage, PREFERENCES))
-            .unwrap_or(defaults);
-        let server = if Api::server_url(&preferences.server_url).is_ok() {
-            preferences.server_url.clone()
-        } else {
-            preferences.server_url.clear();
-            config
-                .as_ref()
-                .map_or_else(String::new, |config| config.server_url.clone())
-        };
+        let (server, preferences) = startup_settings(config.as_ref(), context.storage, lang);
+        theme::set_motion(&context.egui_ctx, preferences.reduce_motion);
+        let allow_guest_button = config
+            .as_ref()
+            .is_none_or(|config| config.allow_guest_button);
         let worker =
             config.and_then(|_| Worker::start(ca_path.clone(), context.egui_ctx.clone()).ok());
         let login_error =
@@ -163,13 +212,21 @@ impl App {
             ca_path,
             server,
             preferences,
+            username: String::new(),
             password: Zeroizing::new(String::new()),
+            allow_guest_button,
+            guest_availability: None,
+            probed_server: None,
+            probe_due: None,
             login_error,
             login_pending: false,
             focus_login: true,
             focus_search: false,
             icon,
             user: None,
+            account: None,
+            editor: None,
+            password_warning_dismissed: false,
             connection: Connection::Offline,
             verified: false,
             next_health: None,
@@ -194,9 +251,9 @@ impl App {
     fn submit(&mut self, action: login::Submit, ctx: &Context) {
         let server = self.server.trim().to_owned();
         let command = match action {
-            login::Submit::Staff => Command::Login {
+            login::Submit::SignIn => Command::Login {
                 server,
-                username: self.preferences.username.trim().to_owned(),
+                username: self.username.trim().to_owned(),
                 password: Zeroizing::new(std::mem::take(&mut *self.password)),
             },
             login::Submit::Guest => {
@@ -215,6 +272,11 @@ impl App {
 
     fn end_session(&mut self, error: Option<Key>) {
         self.user = None;
+        self.account = None;
+        self.editor = None;
+        self.password_warning_dismissed = false;
+        self.probed_server = None;
+        self.username.clear();
         self.password.zeroize();
         self.connection = Connection::Offline;
         self.verified = false;
@@ -245,6 +307,7 @@ impl App {
                         self.focus_search = true;
                         self.next_health = Some(Instant::now() + HEALTH_INTERVAL);
                         self.observe::<()>(Ok(()));
+                        self.send(Command::Departments);
                         self.fetch_results();
                     }
                     Err(error) => {
@@ -259,7 +322,17 @@ impl App {
             {
                 self.observe(result.as_ref().map_err(|error| *error));
                 self.archive.results = match result {
-                    Ok(rows) => {
+                    Ok(mut rows) => {
+                        if self.archive.query.trim().is_empty() {
+                            if self.archive.department.is_none()
+                                && let Some(user) = &self.user
+                                && let Some(pins) = self.preferences.pins.get_mut(&user.pin_scope)
+                            {
+                                pins.retain(|id| rows.iter().any(|row| row.meta.id == *id));
+                            }
+                            let pins = self.pins();
+                            rows.sort_by_key(|row| !pins.contains(&row.meta.id));
+                        }
                         if let Some(id) = self.archive.reselect.take()
                             && let Some(index) = rows.iter().position(|row| row.meta.id == id)
                         {
@@ -271,23 +344,88 @@ impl App {
                     Err(error) => Load::Failed(error),
                 };
             }
-            Event::Previews(seq, result)
-                if self.user.is_some() && self.archive.result_seq.accepts(seq) =>
-            {
-                self.archive.previews_loading = false;
-                match result {
-                    Ok(previews) => {
-                        if let Load::Ready(rows) = &mut self.archive.results {
-                            for (index, text) in previews {
-                                if let Some(row) = rows.get_mut(index) {
-                                    row.snippet = Some(text);
-                                }
+            Event::Departments(Ok(departments)) if self.user.is_some() => {
+                self.archive.departments = departments;
+                if self
+                    .archive
+                    .department
+                    .as_ref()
+                    .is_some_and(|name| !self.archive.departments.contains(name))
+                {
+                    self.archive.department = None;
+                    self.archive.selection.clear();
+                    self.fetch_results();
+                }
+            }
+            Event::Reload(result) if self.user.is_some() => {
+                self.archive.reload_pending = false;
+                self.archive.reload_message = Some(match result {
+                    Ok(()) => {
+                        self.send(Command::Departments);
+                        self.fetch_results();
+                        if let Some(id) = self.archive.document_id.clone() {
+                            self.archive.document = Load::Empty;
+                            self.open_document(id);
+                        }
+                        Notice::new(Key::IndexReloaded, false)
+                    }
+                    Err(error) => Notice::new(error.key(), true),
+                });
+            }
+            Event::Accounts(result) if self.user.is_some() => {
+                if let Some(user) = &mut self.user {
+                    match &result {
+                        Ok(AccountsReply::Profile(info)) => user.info = info.clone(),
+                        Ok(AccountsReply::User(entry)) if entry.username == user.info.username => {
+                            user.info.display_name.clone_from(&entry.display_name);
+                            user.info.role = entry.role;
+                            user.info.admin = entry.admin;
+                            if entry.disabled {
+                                self.send(Command::Logout);
+                                self.end_session(Some(Key::SessionExpired));
+                                return;
                             }
                         }
+                        _ => {}
                     }
-                    Err(_) => {
-                        self.worker = None;
-                        self.end_session(Some(Key::WorkerUnavailable));
+                }
+                if matches!(result, Ok(AccountsReply::PasswordChanged)) {
+                    self.archive.reload_pending = false;
+                }
+                if matches!(result, Ok(AccountsReply::PasswordChanged))
+                    || matches!(self.archive.results, Load::Loading)
+                    || matches!(self.archive.document, Load::Loading)
+                {
+                    self.send(Command::Departments);
+                    self.fetch_results();
+                    if matches!(self.archive.document, Load::Loading)
+                        && let Some(id) = self.archive.document_id.clone()
+                    {
+                        self.archive.document = Load::Empty;
+                        self.open_document(id);
+                    }
+                }
+                if let Some(dialog) = &mut self.account {
+                    dialog.resolve(result);
+                }
+            }
+            Event::SavedDocument(result) if self.user.is_some() && self.editor.is_some() => {
+                self.observe(result.as_ref().map_err(|error| *error));
+                match result {
+                    Ok(document) => {
+                        self.editor = None;
+                        self.archive.document_seq.advance();
+                        self.archive.document_id = Some(document.meta.id.clone());
+                        self.archive.reselect = Some(document.meta.id.clone());
+                        self.archive.document = Load::Ready(document);
+                        self.archive.reload_message = Some(Notice::new(Key::DocumentSaved, false));
+                        self.send(Command::Departments);
+                        self.fetch_results();
+                    }
+                    Err(error) => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.save_failed(error);
+                        }
                     }
                 }
             }
@@ -295,10 +433,21 @@ impl App {
                 if self.user.is_some() && self.archive.document_seq.accepts(seq) =>
             {
                 self.observe(result.as_ref().map_err(|error| *error));
+                if let Some(editor) = &mut self.editor
+                    && editor.reloading()
+                {
+                    editor.reload_result(&result);
+                    if result.is_err() {
+                        return;
+                    }
+                }
                 self.archive.document = match result {
                     Ok(document) => Load::Ready(document),
                     Err(error) => Load::Failed(error),
                 };
+            }
+            Event::GuestAvailability(server, Some(allowed)) if server == self.server.trim() => {
+                self.guest_availability = Some((server, allowed));
             }
             Event::Health(result) if self.user.is_some() => self.observe(result),
             Event::SessionExpired if self.user.is_some() => {
@@ -331,15 +480,16 @@ impl App {
 
     fn fetch_results(&mut self) {
         self.archive.debounce.clear();
-        self.archive.previews_loading = false;
         let seq = self.archive.result_seq.advance();
         let query = self.archive.query.trim();
+        let department = self.archive.department.clone();
         let command = if query.is_empty() {
-            Command::ListDocuments { seq }
+            Command::ListDocuments { seq, department }
         } else {
             Command::Search {
                 seq,
                 q: query.to_owned(),
+                department,
             }
         };
         if self.send(command) {
@@ -361,27 +511,48 @@ impl App {
         }
     }
 
-    fn fetch_previews(&mut self, visible: Range<usize>) {
-        if self.archive.previews_loading || !self.archive.query.trim().is_empty() {
-            return;
+    fn pins(&self) -> &[String] {
+        self.user
+            .as_ref()
+            .and_then(|user| self.preferences.pins.get(&user.pin_scope))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn toggle_pin(&mut self, id: String) {
+        let Some(user) = &self.user else { return };
+        let pins = self
+            .preferences
+            .pins
+            .entry(user.pin_scope.clone())
+            .or_default();
+        if let Some(index) = pins.iter().position(|pin| *pin == id) {
+            pins.remove(index);
+        } else {
+            if pins.len() >= MAX_PINS {
+                pins.remove(0);
+            }
+            pins.push(id);
         }
-        let Load::Ready(results) = &self.archive.results else {
-            return;
-        };
-        let rows: Vec<_> = visible
-            .filter_map(|index| {
-                let row = results.get(index)?;
-                row.snippet.is_none().then(|| (index, row.meta.id.clone()))
-            })
-            .take(PREVIEW_BATCH_SIZE)
-            .collect();
-        if !rows.is_empty()
-            && self.send(Command::Previews {
-                seq: self.archive.result_seq.current(),
-                rows,
-            })
+        if self.archive.query.trim().is_empty()
+            && let Load::Ready(rows) = &mut self.archive.results
         {
-            self.archive.previews_loading = true;
+            let selected = self
+                .archive
+                .selection
+                .index()
+                .and_then(|index| rows.get(index))
+                .map(|row| row.meta.id.clone());
+            rows.sort_by(|a, b| {
+                pins.contains(&b.meta.id)
+                    .cmp(&pins.contains(&a.meta.id))
+                    .then_with(|| b.meta.updated.cmp(&a.meta.updated))
+                    .then_with(|| a.meta.id.cmp(&b.meta.id))
+            });
+            if let Some(index) =
+                selected.and_then(|id| rows.iter().position(|row| row.meta.id == id))
+            {
+                self.archive.selection.select(index);
+            }
         }
     }
 
@@ -412,29 +583,13 @@ impl App {
         }
     }
 
+    fn shortcuts_available(&self) -> bool {
+        self.account.is_none() && self.editor.is_none()
+    }
+
     fn search_keys(&mut self, ctx: &Context, now: Instant) {
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)) {
-            self.focus_search = true;
-        }
-        let focus = ctx.memory(|memory| memory.focused());
-        let query_focused = focus.is_none() || focus == Some(search::input_id());
-        let key = ctx.input_mut(|input| {
-            if input.consume_key(Modifiers::NONE, EguiKey::Escape) {
-                return Some(SearchKey::Escape);
-            }
-            for (key, action) in [
-                (EguiKey::ArrowUp, SearchKey::Up),
-                (EguiKey::ArrowDown, SearchKey::Down),
-            ] {
-                if input.consume_key(Modifiers::NONE, key) {
-                    return Some(action);
-                }
-            }
-            if query_focused && input.consume_key(Modifiers::NONE, EguiKey::Enter) {
-                return Some(SearchKey::Enter);
-            }
-            None
-        });
+        let (focus_search, key) = read_search_shortcuts(ctx, self.shortcuts_available());
+        self.focus_search |= focus_search;
         if let Some(key) = key {
             let count = match &self.archive.results {
                 Load::Ready(rows) => rows.len(),
@@ -474,13 +629,58 @@ impl App {
         }
     }
 
+    fn notice(&mut self, ui: &Ui) -> Option<(Key, bool, f32)> {
+        let now = Instant::now();
+        let active = self.archive.reload_message.as_ref().is_some_and(|notice| {
+            notice.expires.is_none_or(|expires| {
+                if expires > now {
+                    ui.ctx().request_repaint_after(expires - now);
+                }
+                expires > now
+            })
+        });
+        let opacity = theme::animated(ui, egui::Id::unique("archive-notice"), active);
+        if !active && opacity == 0.0 {
+            self.archive.reload_message = None;
+        }
+        self.archive
+            .reload_message
+            .as_ref()
+            .map(|notice| (notice.key, notice.error, opacity))
+    }
+
     fn archive_ui(&mut self, ui: &mut Ui, lang: Lang) {
-        if search::bar(
+        let staff = self
+            .user
+            .as_ref()
+            .is_some_and(|user| user.info.role == shared::Role::Staff);
+        let reload_message = self.notice(ui);
+        let bar = search::bar(
             ui,
             lang,
-            &mut self.archive.query,
-            std::mem::take(&mut self.focus_search),
-        ) {
+            search::Bar {
+                query: &mut self.archive.query,
+                focus: std::mem::take(&mut self.focus_search),
+                departments: &self.archive.departments,
+                department: &mut self.archive.department,
+                staff,
+                reload_pending: self.archive.reload_pending,
+                reload_message,
+            },
+        );
+        if bar.new_document && self.editor.is_none() {
+            self.editor = Some(editor::Dialog::new(None));
+        }
+        if bar.reload && self.send(Command::Reload) {
+            self.archive.reload_pending = true;
+            self.archive.reload_message = None;
+        }
+        if bar.department_changed {
+            self.archive.selection.clear();
+            self.archive.reselect = None;
+            self.archive.scroll_to = Some(0);
+            self.fetch_results();
+        } else if bar.query_changed {
             let now = Instant::now();
             self.query_changed(now);
             if let Some(remaining) = self.archive.debounce.remaining(now) {
@@ -499,6 +699,7 @@ impl App {
             self.archive.query.trim().is_empty(),
             self.archive.selection.index(),
             scroll_to,
+            self.pins(),
         );
         if let Some(index) = actions.selected {
             self.open_row(index);
@@ -508,16 +709,57 @@ impl App {
         if actions.retry {
             self.fetch_results();
         }
-        self.fetch_previews(actions.visible);
-        if viewer::show(
+        if let Some(id) = actions.pin {
+            self.toggle_pin(id);
+        }
+        let pinned = self
+            .archive
+            .document_id
+            .as_ref()
+            .is_some_and(|id| self.pins().contains(id));
+        let action = viewer::show(
             ui,
             lang,
             &self.archive.document,
             &mut self.archive.markdown_cache,
             self.archive.document_seq.current(),
-        ) && let Some(id) = self.archive.document_id.clone()
-        {
-            self.open_document(id);
+            pinned,
+            staff,
+        );
+        if let Some(id) = self.archive.document_id.clone() {
+            match action {
+                viewer::Action::Retry => self.open_document(id),
+                viewer::Action::Pin => self.toggle_pin(id),
+                viewer::Action::Edit => {
+                    if let Load::Ready(document) = &self.archive.document {
+                        self.editor = Some(editor::Dialog::new(Some(document)));
+                    }
+                }
+                viewer::Action::None => {}
+            }
+        }
+    }
+
+    fn probe_guest(&mut self, ctx: &Context) {
+        if !self.allow_guest_button || self.worker.is_none() {
+            return;
+        }
+        let server = self.server.trim();
+        let now = Instant::now();
+        if self.probed_server.as_deref() != Some(server) {
+            self.probed_server = Some(server.to_owned());
+            self.probe_due = Some(now + Duration::from_millis(250));
+        }
+        if let Some(due) = self.probe_due {
+            if now >= due {
+                self.probe_due = Some(now + HEALTH_INTERVAL);
+                ctx.request_repaint_after(HEALTH_INTERVAL);
+                self.send(Command::Probe {
+                    server: server.to_owned(),
+                });
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
         }
     }
 
@@ -531,37 +773,53 @@ impl App {
                 (key, path)
             })
         };
+        let allow_guest_button = self.allow_guest_button
+            && self
+                .guest_availability
+                .as_ref()
+                .is_none_or(|(server, allowed)| server != self.server.trim() || *allowed);
         let action = login::show(
             ui.ctx(),
             lang,
             login::View {
                 server: &mut self.server,
-                username: &mut self.preferences.username,
+                username: &mut self.username,
                 password: &mut self.password,
                 error,
                 pending: self.login_pending,
                 enabled: self.worker.is_some(),
+                allow_guest_button,
                 focus: std::mem::take(&mut self.focus_login),
                 icon: self.icon.as_ref(),
             },
         );
-        if let Ok(url) = Api::server_url(&self.server) {
-            self.preferences.server_url = url.as_str().trim_end_matches('/').to_owned();
-        }
         if let Some(action) = action {
             self.submit(action, ui.ctx());
         }
+        self.probe_guest(ui.ctx());
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let had_account_dialog = self.account.is_some();
         self.receive();
+        if had_account_dialog && self.account.is_none() {
+            accounts::clear_password_history(ctx);
+        }
         if self.user.is_none() {
             return;
         }
         let now = Instant::now();
         self.search_keys(ctx, now);
+        if ctx.input(|input| input.viewport().close_requested())
+            && self
+                .editor
+                .as_mut()
+                .is_some_and(editor::Dialog::intercept_exit)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if self.archive.debounce.take_due(now) {
             self.fetch_results();
         }
@@ -583,19 +841,81 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let logout = status::show(
+        let status = status::show(
             ui,
             &mut self.preferences.lang,
+            &mut self.preferences.reduce_motion,
             self.connection,
             self.verified,
             self.user.as_ref(),
         );
-        if logout && self.send(Command::Logout) {
+        if status.logout && self.editor.is_none() && self.send(Command::Logout) {
             self.end_session(None);
         }
         let lang = self.preferences.lang;
-        if self.user.is_some() {
+        let warning =
+            should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed);
+        let warning_opacity = theme::animated(ui, egui::Id::unique("default-password"), warning);
+        if self.user.is_none() {
+            theme::animated(ui, egui::Id::unique("archive-notice"), false);
+        }
+        if let Some(user) = &self.user {
+            if status.profile {
+                self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
+            }
+            if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
+                self.account = Some(accounts::Dialog::users());
+            }
+            if warning_opacity > 0.0 {
+                egui::Panel::top("default-password")
+                    .resizable(false)
+                    .show(ui, |ui| {
+                        ui.multiply_opacity(warning_opacity);
+                        ui.horizontal(|ui| {
+                            ui.label(t(lang, Key::DefaultPassword));
+                            if ui.small_button(t(lang, Key::Dismiss)).clicked() {
+                                self.password_warning_dismissed = true;
+                            }
+                        });
+                    });
+            }
             self.archive_ui(ui, lang);
+            if let Some(action) = self
+                .editor
+                .as_mut()
+                .and_then(|editor| editor.show(ui.ctx(), lang))
+            {
+                match action {
+                    editor::Action::Close => self.editor = None,
+                    editor::Action::Exit => {
+                        self.editor = None;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    editor::Action::Reload(id) => {
+                        let seq = self.archive.document_seq.advance();
+                        self.send(Command::OpenDocument { seq, id });
+                    }
+                    editor::Action::Save(save) => {
+                        if !self.send(Command::SaveDocument(save))
+                            && let Some(editor) = self.editor.as_mut()
+                        {
+                            editor.save_failed(NetError::WorkerUnavailable);
+                        }
+                    }
+                }
+            }
+            if let Some(action) = self
+                .account
+                .as_mut()
+                .and_then(|dialog| dialog.show(ui.ctx(), lang))
+            {
+                match action {
+                    accounts::Action::Close => self.account = None,
+                    accounts::Action::Send(command) => {
+                        self.send(Command::Accounts(command));
+                    }
+                }
+            }
         } else {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(theme::BG))
@@ -611,5 +931,144 @@ impl eframe::App for App {
 
     fn persist_egui_memory(&self) -> bool {
         false
+    }
+}
+
+fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<SearchKey>) {
+    if !available {
+        return (false, None);
+    }
+    let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
+    let focus = ctx.memory(|memory| memory.focused());
+    let query_focused = focus.is_none() || focus == Some(search::input_id());
+    if !query_focused && ctx.egui_wants_keyboard_input() {
+        return (focus_search, None);
+    }
+    let key = ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::NONE, EguiKey::Escape) {
+            return Some(SearchKey::Escape);
+        }
+        for (key, action) in [
+            (EguiKey::ArrowUp, SearchKey::Up),
+            (EguiKey::ArrowDown, SearchKey::Down),
+        ] {
+            if input.consume_key(Modifiers::NONE, key) {
+                return Some(action);
+            }
+        }
+        if query_focused && input.consume_key(Modifiers::NONE, EguiKey::Enter) {
+            return Some(SearchKey::Enter);
+        }
+        None
+    });
+    (focus_search, key)
+}
+
+fn should_show_password_warning(user: Option<&User>, dismissed: bool) -> bool {
+    !dismissed && user.is_some_and(|user| user.info.admin && user.info.default_password)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::Storage;
+
+    struct PreferencesStorage(Option<String>);
+
+    impl Storage for PreferencesStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            assert_eq!(key, PREFERENCES);
+            self.0.clone()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            assert_eq!(key, PREFERENCES);
+            self.0 = Some(value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            assert_eq!(key, PREFERENCES);
+            self.0 = None;
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn editor_blocks_global_shortcuts_without_consuming_text_input() {
+        let context = Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let input = egui::RawInput {
+            events: vec![
+                key(EguiKey::K, Modifiers::CTRL),
+                key(EguiKey::ArrowUp, Modifiers::NONE),
+                key(EguiKey::ArrowDown, Modifiers::NONE),
+                key(EguiKey::Escape, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            let (focus, key) = read_search_shortcuts(ctx, false);
+            assert!(!focus);
+            assert!(key.is_none());
+            let (focus, key) = read_search_shortcuts(ctx, true);
+            assert!(focus);
+            assert!(matches!(key, Some(SearchKey::Escape)));
+            assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowUp)));
+            assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowDown)));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn pins_and_motion_survive_restart_with_separate_account_scopes() {
+        let mut storage = PreferencesStorage(None);
+        let (_, mut preferences) = startup_settings(None, Some(&storage), Lang::En);
+        preferences.pins.insert(
+            "archive-account-one".to_owned(),
+            vec!["document-one".to_owned()],
+        );
+        preferences.pins.insert(
+            "archive-account-two".to_owned(),
+            vec!["document-two".to_owned()],
+        );
+        preferences.reduce_motion = true;
+        eframe::set_value(&mut storage, PREFERENCES, &preferences);
+        let (_, reopened) = startup_settings(None, Some(&storage), Lang::Pt);
+        assert_eq!(reopened.pins, preferences.pins);
+        assert!(reopened.reduce_motion);
+        assert_eq!(reopened.lang, Lang::En);
+    }
+
+    #[test]
+    fn config_wins_over_legacy_preferences_and_only_language_is_saved() {
+        let mut storage = PreferencesStorage(Some(
+            r#"(server_url:"https://old:8443",username:"previous",lang:En)"#.to_owned(),
+        ));
+        let mut config = ClientConfig {
+            server_url: "https://configured:8443".into(),
+            ca_path: PathBuf::new(),
+            locale: Some("pt-BR".into()),
+            allow_guest_button: true,
+        };
+        let (server, preferences) = startup_settings(Some(&config), Some(&storage), Lang::En);
+        assert_eq!(server, config.server_url);
+        assert_eq!(preferences.lang, Lang::Pt);
+        config.locale = None;
+        let (_, saved) = startup_settings(Some(&config), Some(&storage), Lang::Pt);
+        assert_eq!(saved.lang, Lang::En);
+
+        eframe::set_value(&mut storage, PREFERENCES, &preferences);
+        assert_eq!(
+            storage.get_string(PREFERENCES).as_deref(),
+            Some("(lang:Pt,reduce_motion:false)")
+        );
     }
 }

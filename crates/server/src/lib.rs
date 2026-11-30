@@ -1,5 +1,8 @@
+mod accounts;
+mod atomic;
 pub mod auth;
 pub mod config;
+pub mod documents;
 pub mod error;
 pub mod index;
 pub mod rate_limit;
@@ -18,7 +21,6 @@ use axum::http::{HeaderValue, Request, StatusCode, header};
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use shared::api::API_PREFIX;
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
@@ -26,6 +28,7 @@ use tracing::Level;
 
 use crate::auth::TokenService;
 use crate::config::{ConfigError, MIN_TOKEN_SECRET_BYTES, Secrets, ServerConfig};
+use crate::documents::DocumentStore;
 use crate::error::StartupError;
 use crate::index::Index;
 use crate::rate_limit::{RateLimiter, WINDOW};
@@ -38,23 +41,28 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct AppState {
     pub users: Arc<UserStore>,
-    pub index: Arc<Index>,
+    pub documents: Arc<DocumentStore>,
     pub tokens: Arc<TokenService>,
     pub limiter: Arc<RateLimiter>,
+    pub password_limiter: Arc<RateLimiter<String>>,
+    pub allow_guest: bool,
 }
 
 impl AppState {
     pub fn new(
         users: UserStore,
-        index: Index,
+        documents: DocumentStore,
         tokens: TokenService,
         limiter: RateLimiter,
+        allow_guest: bool,
     ) -> AppState {
         AppState {
             users: Arc::new(users),
-            index: Arc::new(index),
+            documents: Arc::new(documents),
             tokens: Arc::new(tokens),
+            password_limiter: Arc::new(limiter.for_accounts()),
             limiter: Arc::new(limiter),
+            allow_guest,
         }
     }
 }
@@ -65,7 +73,6 @@ pub fn build_router(state: AppState) -> Router {
         .nest(API_PREFIX, api)
         .fallback(routes::not_found)
         .with_state(state)
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
@@ -161,7 +168,13 @@ pub async fn prepare(config: &ServerConfig, secrets: Secrets) -> Result<Server, 
     Ok(Server {
         listener,
         tls,
-        state: AppState::new(users, index, tokens, limiter),
+        state: AppState::new(
+            users,
+            DocumentStore::new(config.documents_dir.clone(), index),
+            tokens,
+            limiter,
+            config.allow_guest,
+        ),
     })
 }
 

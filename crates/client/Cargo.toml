@@ -14,7 +14,8 @@ clap.workspace = true
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "x11"] }
 egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-pulldown-cmark = { version = "0.13.6", default-features = false }
+hex.workspace = true
+ring.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

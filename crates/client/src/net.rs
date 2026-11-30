@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use pulldown_cmark::{Event as MarkdownEvent, Parser, TagEnd};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::de::DeserializeOwned;
 use shared::api;
 use shared::{
-    ApiError, Document, DocumentMeta, ErrorCode, HealthResponse, LoginResponse, Role,
-    SearchResponse, SessionInfo,
+    ApiError, ChangePassword, CreateUser, Document, DocumentDraft, DocumentListItem, DocumentMeta,
+    DocumentUpdate, ErrorCode, HealthResponse, LoginResponse, ResetPassword, SearchResponse,
+    SessionInfo, UpdateProfile, UpdateUser, UserSummary,
 };
 use tokio::sync::mpsc as commands;
 use tokio::task::{AbortHandle, JoinSet};
@@ -31,6 +31,7 @@ pub enum NetError {
     ConnectionFailed,
     Timeout,
     InvalidResponse,
+    DocumentSize,
     WorkerUnavailable,
 }
 
@@ -42,6 +43,8 @@ impl NetError {
                 ErrorCode::Unauthorized => Key::Unauthorized,
                 ErrorCode::TokenExpired => Key::SessionExpired,
                 ErrorCode::NotFound => Key::NotFound,
+                ErrorCode::Forbidden => Key::Forbidden,
+                ErrorCode::Conflict => Key::Conflict,
                 ErrorCode::BadRequest => Key::BadRequest,
                 ErrorCode::RateLimited => Key::RateLimited,
                 ErrorCode::Internal => Key::ServerError,
@@ -55,12 +58,16 @@ impl NetError {
             Self::ConnectionFailed => Key::ConnectionFailed,
             Self::Timeout => Key::Timeout,
             Self::InvalidResponse => Key::InvalidResponse,
+            Self::DocumentSize => Key::DocumentSize,
             Self::WorkerUnavailable => Key::WorkerUnavailable,
         }
     }
 
     pub fn is_transport_failure(self) -> bool {
-        !matches!(self, Self::Api(_) | Self::InvalidResponse)
+        !matches!(
+            self,
+            Self::Api(_) | Self::InvalidResponse | Self::DocumentSize
+        )
     }
 
     fn ends_session(self) -> bool {
@@ -71,6 +78,7 @@ impl NetError {
     }
 }
 
+#[derive(Clone)]
 pub struct Api {
     client: Client,
     base: Url,
@@ -167,22 +175,146 @@ impl Api {
         read(self.client.get(self.url(api::ME)).bearer_auth(token)).await
     }
 
-    pub async fn documents(&self, token: &str) -> Result<Vec<DocumentMeta>, NetError> {
-        read(self.client.get(self.url(api::DOCUMENTS)).bearer_auth(token)).await
+    fn account_url(&self, username: &str) -> Result<Url, NetError> {
+        let mut url = self.url(api::USERS);
+        url.path_segments_mut()
+            .map_err(|_| NetError::InvalidUrl)?
+            .push(username);
+        Ok(url)
     }
 
-    pub async fn document(&self, token: &str, id: &str) -> Result<Document, NetError> {
+    async fn manage(
+        &self,
+        token: &str,
+        command: AccountsCommand,
+    ) -> Result<AccountsReply, NetError> {
+        let users = self.url(api::USERS);
+        match command {
+            AccountsCommand::List => read(self.client.get(users).bearer_auth(token))
+                .await
+                .map(AccountsReply::List),
+            AccountsCommand::Create(data) => {
+                read(self.client.post(users).bearer_auth(token).json(&data))
+                    .await
+                    .map(AccountsReply::User)
+            }
+            AccountsCommand::Update(username, data) => read(
+                self.client
+                    .patch(self.account_url(&username)?)
+                    .bearer_auth(token)
+                    .json(&data),
+            )
+            .await
+            .map(AccountsReply::User),
+            AccountsCommand::Reset(username, data) => {
+                let mut url = self.account_url(&username)?;
+                url.path_segments_mut()
+                    .map_err(|_| NetError::InvalidUrl)?
+                    .push("password");
+                read::<()>(self.client.post(url).bearer_auth(token).json(&data)).await?;
+                Ok(AccountsReply::Reset)
+            }
+            AccountsCommand::Profile(data) => read(
+                self.client
+                    .patch(self.url(api::PROFILE))
+                    .bearer_auth(token)
+                    .json(&data),
+            )
+            .await
+            .map(AccountsReply::Profile),
+            AccountsCommand::Change(data) => read(
+                self.client
+                    .put(self.url(api::PASSWORD))
+                    .bearer_auth(token)
+                    .json(&data),
+            )
+            .await
+            .map(AccountsReply::Changed),
+        }
+    }
+
+    pub async fn documents(&self, token: &str) -> Result<Vec<DocumentMeta>, NetError> {
+        Ok(self
+            .list(token, None)
+            .await?
+            .into_iter()
+            .map(|item| item.meta)
+            .collect())
+    }
+
+    pub async fn list(
+        &self,
+        token: &str,
+        department: Option<&str>,
+    ) -> Result<Vec<DocumentListItem>, NetError> {
+        read(
+            department_query(self.client.get(self.url(api::DOCUMENTS)), department)
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn departments(&self, token: &str) -> Result<Vec<String>, NetError> {
+        read(
+            self.client
+                .get(self.url(api::DEPARTMENTS))
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn reload(&self, token: &str) -> Result<(), NetError> {
+        read(self.client.post(self.url(api::RELOAD)).bearer_auth(token)).await
+    }
+
+    fn document_url(&self, id: &str) -> Result<Url, NetError> {
         let mut url = self.url(api::DOCUMENTS);
         url.path_segments_mut()
             .map_err(|_| NetError::InvalidUrl)?
             .push(id);
-        read(self.client.get(url).bearer_auth(token)).await
+        Ok(url)
+    }
+
+    pub async fn document(&self, token: &str, id: &str) -> Result<Document, NetError> {
+        read(self.client.get(self.document_url(id)?).bearer_auth(token)).await
+    }
+
+    async fn save_document(&self, token: &str, save: DocumentSave) -> Result<Document, NetError> {
+        let (request, json) = match save {
+            DocumentSave::Create(draft) => (
+                self.client.post(self.url(api::DOCUMENTS)),
+                serde_json::to_vec(&draft),
+            ),
+            DocumentSave::Update(id, draft) => (
+                self.client.put(self.document_url(&id)?),
+                serde_json::to_vec(&draft),
+            ),
+        };
+        let json = json.map_err(|_| NetError::InvalidResponse)?;
+        if json.len() > api::MAX_DOCUMENT_REQUEST_BYTES {
+            return Err(NetError::DocumentSize);
+        }
+        read(
+            request
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json),
+        )
+        .await
     }
 
     pub async fn search(&self, token: &str, query: &str) -> Result<SearchResponse, NetError> {
+        self.search_department(token, query, None).await
+    }
+
+    pub async fn search_department(
+        &self,
+        token: &str,
+        query: &str,
+        department: Option<&str>,
+    ) -> Result<SearchResponse, NetError> {
         read(
-            self.client
-                .get(self.url(api::SEARCH))
+            department_query(self.client.get(self.url(api::SEARCH)), department)
                 .query(&[("q", query), ("limit", &api::MAX_SEARCH_LIMIT.to_string())])
                 .bearer_auth(token),
         )
@@ -190,10 +322,20 @@ impl Api {
     }
 }
 
+fn department_query(request: RequestBuilder, department: Option<&str>) -> RequestBuilder {
+    match department {
+        Some(department) => request.query(&[("department", department)]),
+        None => request,
+    }
+}
+
 async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetError> {
     let response = request.send().await.map_err(request_error)?;
     let status = response.status();
     if status.is_success() {
+        if status == StatusCode::NO_CONTENT {
+            return serde_json::from_str("null").map_err(|_| NetError::InvalidResponse);
+        }
         return response.json().await.map_err(|error| {
             if error.is_decode() {
                 NetError::InvalidResponse
@@ -211,6 +353,9 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
             }
             _ => ErrorCode::Unauthorized,
         },
+        StatusCode::FORBIDDEN => ErrorCode::Forbidden,
+        StatusCode::CONFLICT => ErrorCode::Conflict,
+        StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::BadRequest,
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(NetError::Timeout),
         _ => match error {
@@ -255,18 +400,23 @@ pub(crate) enum Command {
     Guest {
         server: String,
     },
+    Probe {
+        server: String,
+    },
     Logout,
     Search {
         seq: u64,
         q: String,
+        department: Option<String>,
     },
     ListDocuments {
         seq: u64,
+        department: Option<String>,
     },
-    Previews {
-        seq: u64,
-        rows: Vec<(usize, String)>,
-    },
+    Departments,
+    Reload,
+    Accounts(AccountsCommand),
+    SaveDocument(DocumentSave),
     OpenDocument {
         seq: u64,
         id: String,
@@ -274,18 +424,45 @@ pub(crate) enum Command {
     Health,
 }
 
+pub(crate) enum DocumentSave {
+    Create(DocumentDraft),
+    Update(String, DocumentUpdate),
+}
+
+pub(crate) enum AccountsCommand {
+    List,
+    Create(CreateUser),
+    Update(String, UpdateUser),
+    Reset(String, ResetPassword),
+    Profile(UpdateProfile),
+    Change(ChangePassword),
+}
+
+pub(crate) enum AccountsReply {
+    List(Vec<UserSummary>),
+    User(UserSummary),
+    Reset,
+    Profile(SessionInfo),
+    Changed(LoginResponse),
+    PasswordChanged,
+}
+
 #[derive(Debug)]
 pub(crate) struct User {
-    pub role: Role,
-    pub display_name: String,
+    pub info: SessionInfo,
+    pub pin_scope: String,
 }
 
 pub(crate) enum Event {
     Login(Result<User, NetError>),
     Results(u64, Result<Vec<ResultRow>, NetError>),
-    Previews(u64, Result<Vec<(usize, String)>, NetError>),
+    Departments(Result<Vec<String>, NetError>),
+    Reload(Result<(), NetError>),
+    Accounts(Result<AccountsReply, NetError>),
     Document(u64, Result<Document, NetError>),
+    SavedDocument(Result<Document, NetError>),
     Health(Result<(), NetError>),
+    GuestAvailability(String, Option<bool>),
     SessionExpired,
     WorkerUnavailable,
 }
@@ -294,7 +471,10 @@ impl Event {
     fn ends_session(&self) -> bool {
         match self {
             Self::Results(_, Err(error))
-            | Self::Previews(_, Err(error))
+            | Self::Departments(Err(error))
+            | Self::Reload(Err(error))
+            | Self::Accounts(Err(error))
+            | Self::SavedDocument(Err(error))
             | Self::Document(_, Err(error)) => error.ends_session(),
             _ => false,
         }
@@ -319,8 +499,11 @@ enum TaskResult {
 #[derive(Default)]
 struct PendingRequests {
     results: Option<AbortHandle>,
-    previews: Option<AbortHandle>,
+    departments: Option<AbortHandle>,
+    reload: Option<AbortHandle>,
+    accounts: Option<AbortHandle>,
     document: Option<AbortHandle>,
+    save: Option<AbortHandle>,
     health: Option<AbortHandle>,
 }
 
@@ -364,6 +547,8 @@ async fn run(
     let mut session = None;
     let mut tasks = JoinSet::new();
     let mut pending = PendingRequests::default();
+    let mut probe: Option<AbortHandle> = None;
+    let mut renewing = false;
     loop {
         tokio::select! {
             command = commands.recv() => {
@@ -381,13 +566,35 @@ async fn run(
                             TaskResult::Login(authenticate(server, ca, None).await)
                         });
                     }
+                    Command::Probe { server } => {
+                        if let Some(task) = probe.take() {
+                            task.abort();
+                        }
+                        let ca = ca.clone();
+                        probe = Some(tasks.spawn(async move {
+                            let allow_guest = match Api::new(&server, &ca) {
+                                Ok(api) => api.health().await.ok().map(|health| health.allow_guest),
+                                Err(_) => None,
+                            };
+                            TaskResult::Request(Event::GuestAvailability(server, allow_guest))
+                        }));
+                    }
                     Command::Logout => {
                         tasks = JoinSet::new();
                         pending = PendingRequests::default();
                         session = None;
+                        renewing = false;
                     }
                     request => {
+                        if renewing {
+                            continue;
+                        }
                         if let Some(session) = &session {
+                            if matches!(request, Command::Accounts(AccountsCommand::Change(_))) {
+                                tasks = JoinSet::new();
+                                pending = PendingRequests::default();
+                                renewing = true;
+                            }
                             start_request(&mut tasks, Arc::clone(session), request, &mut pending);
                         }
                     }
@@ -400,7 +607,19 @@ async fn run(
                         notify(Event::Login(Ok(user)));
                     }
                     Some(Ok(TaskResult::Login(Err(error)))) => notify(Event::Login(Err(error))),
-                    Some(Ok(TaskResult::Request(event))) => {
+                    Some(Ok(TaskResult::Request(mut event))) => {
+                        if let Event::Accounts(result) = &mut event {
+                            renewing = false;
+                            if let Ok(AccountsReply::Changed(response)) = result
+                                && let Some(active) = &session
+                            {
+                                session = Some(Arc::new(Session {
+                                    api: active.api.clone(),
+                                    token: Zeroizing::new(std::mem::take(&mut response.token)),
+                                }));
+                                *result = Ok(AccountsReply::PasswordChanged);
+                            }
+                        }
                         if event.ends_session() {
                             tasks = JoinSet::new();
                             pending = PendingRequests::default();
@@ -431,17 +650,13 @@ async fn authenticate(
         Some((username, password)) => api.login(&username, password.as_str()).await?,
         None => api.guest().await?,
     };
+    let token = Zeroizing::new(response.token);
+    let info = api.me(&token).await?;
     let user = User {
-        role: response.role,
-        display_name: response.display_name,
+        pin_scope: pin_scope(&api.base, &info.username),
+        info,
     };
-    Ok((
-        Session {
-            api,
-            token: Zeroizing::new(response.token),
-        },
-        user,
-    ))
+    Ok((Session { api, token }, user))
 }
 
 fn start_request(
@@ -451,14 +666,12 @@ fn start_request(
     pending: &mut PendingRequests,
 ) {
     let pending = match request {
-        Command::Search { .. } | Command::ListDocuments { .. } => {
-            if let Some(task) = pending.previews.take() {
-                task.abort();
-            }
-            &mut pending.results
-        }
-        Command::Previews { .. } => &mut pending.previews,
+        Command::Search { .. } | Command::ListDocuments { .. } => &mut pending.results,
+        Command::Departments => &mut pending.departments,
+        Command::Reload => &mut pending.reload,
+        Command::Accounts(_) => &mut pending.accounts,
         Command::OpenDocument { .. } => &mut pending.document,
+        Command::SaveDocument(_) => &mut pending.save,
         Command::Health => &mut pending.health,
         _ => return,
     };
@@ -468,36 +681,43 @@ fn start_request(
     *pending = Some(tasks.spawn(async move {
         let Session { api, token } = session.as_ref();
         let event = match request {
-            Command::Search { seq, q } => Event::Results(
+            Command::Search { seq, q, department } => Event::Results(
                 seq,
-                api.search(token, &q).await.map(|results| {
-                    results
-                        .hits
-                        .into_iter()
-                        .map(|hit| ResultRow {
-                            meta: hit.meta,
-                            snippet: Some(hit.snippet),
-                        })
-                        .collect()
-                }),
+                api.search_department(token, &q, department.as_deref())
+                    .await
+                    .map(|results| {
+                        results
+                            .hits
+                            .into_iter()
+                            .map(|hit| ResultRow {
+                                meta: hit.meta,
+                                snippet: Some(hit.snippet),
+                            })
+                            .collect()
+                    }),
             ),
-            Command::ListDocuments { seq } => Event::Results(
+            Command::ListDocuments { seq, department } => Event::Results(
                 seq,
-                api.documents(token).await.map(|documents| {
-                    documents
-                        .into_iter()
-                        .map(|meta| ResultRow {
-                            meta,
-                            snippet: None,
-                        })
-                        .collect()
-                }),
+                api.list(token, department.as_deref())
+                    .await
+                    .map(|documents| {
+                        documents
+                            .into_iter()
+                            .map(|item| ResultRow {
+                                meta: item.meta,
+                                snippet: item.snippet,
+                            })
+                            .collect()
+                    }),
             ),
-            Command::Previews { seq, rows } => {
-                Event::Previews(seq, document_previews(session, rows).await)
-            }
+            Command::Departments => Event::Departments(api.departments(token).await),
+            Command::Reload => Event::Reload(api.reload(token).await),
+            Command::Accounts(command) => Event::Accounts(api.manage(token, command).await),
             Command::OpenDocument { seq, id } => {
                 Event::Document(seq, api.document(token, &id).await)
+            }
+            Command::SaveDocument(save) => {
+                Event::SavedDocument(api.save_document(token, save).await)
             }
             Command::Health => Event::Health(api.health().await.map(|_| ())),
             _ => return TaskResult::Request(Event::WorkerUnavailable),
@@ -506,65 +726,9 @@ fn start_request(
     }));
 }
 
-async fn document_previews(
-    session: Arc<Session>,
-    rows: Vec<(usize, String)>,
-) -> Result<Vec<(usize, String)>, NetError> {
-    let mut tasks = JoinSet::new();
-    for (index, id) in rows {
-        let session = Arc::clone(&session);
-        tasks.spawn(async move { (index, session.api.document(&session.token, &id).await) });
-    }
-    let mut previews = Vec::with_capacity(tasks.len());
-    while let Some(task) = tasks.join_next().await {
-        let (index, result) = task.map_err(|_| NetError::WorkerUnavailable)?;
-        let text = match result {
-            Ok(document) => snippet(&document.body),
-            Err(error) if error.ends_session() => return Err(error),
-            Err(_) => String::new(),
-        };
-        previews.push((index, text));
-    }
-    Ok(previews)
-}
-
-fn snippet(markdown: &str) -> String {
-    const LIMIT: usize = 220;
-    let mut text = String::new();
-    let mut length = 0;
-    let mut space = false;
-    for event in Parser::new(markdown) {
-        let piece = match &event {
-            MarkdownEvent::Text(piece) | MarkdownEvent::Code(piece) => piece.as_ref(),
-            MarkdownEvent::SoftBreak
-            | MarkdownEvent::HardBreak
-            | MarkdownEvent::End(
-                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
-            ) => " ",
-            _ => continue,
-        };
-        for ch in piece.chars() {
-            if ch.is_whitespace() {
-                space = length != 0;
-                continue;
-            }
-            if length + usize::from(space) >= LIMIT {
-                if length == LIMIT {
-                    text.pop();
-                }
-                text.push('…');
-                return text;
-            }
-            if space {
-                text.push(' ');
-                length += 1;
-                space = false;
-            }
-            text.push(ch);
-            length += 1;
-        }
-    }
-    text
+fn pin_scope(server: &Url, username: &str) -> String {
+    let key = format!("{}\n{username}", server.origin().ascii_serialization());
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, key.as_bytes()))
 }
 
 #[cfg(test)]
@@ -574,15 +738,31 @@ mod tests {
     use shared::ErrorCode;
 
     #[test]
-    fn document_preview_uses_plain_text_and_preserves_unicode() {
-        assert_eq!(
-            super::snippet("## Política\n\nGuia de **férias** e `benefícios`."),
-            "Política Guia de férias e benefícios."
-        );
-        let markdown = "ã".repeat(300);
-        let preview = super::snippet(&markdown);
-        assert_eq!(preview.chars().count(), 220);
-        assert!(preview.ends_with('…'));
+    fn forbidden_and_conflict_keep_the_session() {
+        for code in [
+            ErrorCode::Forbidden,
+            ErrorCode::Conflict,
+            ErrorCode::InvalidCredentials,
+        ] {
+            let event = super::Event::Reload(Err(NetError::Api(code)));
+            assert!(!event.ends_session());
+        }
+        for code in [ErrorCode::Unauthorized, ErrorCode::TokenExpired] {
+            let event = super::Event::Reload(Err(NetError::Api(code)));
+            assert!(event.ends_session());
+        }
+    }
+
+    #[test]
+    fn pin_scope_combines_the_canonical_origin_and_username() {
+        let a = super::Api::server_url("https://LOCALHOST:443").unwrap();
+        let b = super::Api::server_url("https://localhost/").unwrap();
+        let other = super::Api::server_url("https://localhost:8443").unwrap();
+        let scope = super::pin_scope(&a, "staff");
+        assert_eq!(scope, super::pin_scope(&b, "staff"));
+        assert_ne!(scope, super::pin_scope(&b, "visitor"));
+        assert_ne!(scope, super::pin_scope(&other, "staff"));
+        assert!(!scope.contains("staff"));
     }
 
     #[test]
@@ -591,6 +771,8 @@ mod tests {
             (ErrorCode::InvalidCredentials, Key::InvalidCredentials),
             (ErrorCode::Unauthorized, Key::Unauthorized),
             (ErrorCode::TokenExpired, Key::SessionExpired),
+            (ErrorCode::Forbidden, Key::Forbidden),
+            (ErrorCode::Conflict, Key::Conflict),
             (ErrorCode::NotFound, Key::NotFound),
             (ErrorCode::BadRequest, Key::BadRequest),
             (ErrorCode::RateLimited, Key::RateLimited),

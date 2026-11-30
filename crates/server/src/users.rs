@@ -2,13 +2,20 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::atomic;
+use crate::auth::AuthUser;
 use crate::config::EnvUser;
+use crate::error::AppError;
 use argon2::password_hash::PasswordVerifier;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordHasher};
 use serde::{Deserialize, Serialize};
-use shared::Role;
+use shared::{Role, UserSummary};
 use thiserror::Error;
 
 pub const GUEST_USERNAME: &str = "guest";
@@ -36,6 +43,8 @@ pub enum UsersError {
     Duplicate(String),
     #[error("user {0:?} has an invalid password hash")]
     InvalidHash(String),
+    #[error("admin account {0:?} must have the staff role")]
+    InvalidAdmin(String),
     #[error("password hashing failed: {0}")]
     Hashing(String),
 }
@@ -46,6 +55,12 @@ pub struct UserRecord {
     pub display_name: String,
     pub role: Role,
     pub password_hash: String,
+    #[serde(default)]
+    pub session_epoch: u64,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub admin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,15 +68,26 @@ pub struct User {
     pub username: String,
     pub display_name: String,
     pub role: Role,
+    pub session_epoch: u64,
+    pub disabled: bool,
+    pub admin: bool,
+    pub managed_by_env: bool,
 }
 
-struct StoredUser {
-    user: User,
-    password_hash: String,
+#[derive(Clone)]
+pub(crate) struct StoredUser {
+    pub(crate) user: User,
+    pub(crate) password_hash: String,
 }
+
+type Users = HashMap<String, StoredUser>;
 
 pub struct UserStore {
-    users: HashMap<String, StoredUser>,
+    users: RwLock<Arc<Users>>,
+    path: PathBuf,
+    writes: Arc<Mutex<()>>,
+    hashing: Arc<Semaphore>,
+    default_password: AtomicBool,
 }
 
 pub fn hash_password(password: &str) -> Result<String, UsersError> {
@@ -97,73 +123,235 @@ pub fn read_records(path: &Path) -> Result<Vec<UserRecord>, UsersError> {
 
 impl UserStore {
     pub fn load(path: &Path, env_users: Vec<EnvUser>) -> Result<UserStore, UsersError> {
-        UserStore::build(read_records(path)?, env_users)
+        let mut store = Self::build(read_records(path)?, env_users)?;
+        store.path = path.to_owned();
+        let in_use = default_passwords_in_use(&store.snapshot());
+        for username in &in_use {
+            tracing::warn!(user = username, "bundled password is still configured");
+        }
+        store.default_password = AtomicBool::new(!in_use.is_empty());
+        Ok(store)
     }
 
-    pub fn build(
-        records: Vec<UserRecord>,
-        env_users: Vec<EnvUser>,
-    ) -> Result<UserStore, UsersError> {
+    pub fn build(records: Vec<UserRecord>, env_users: Vec<EnvUser>) -> Result<Self, UsersError> {
         let mut users = HashMap::new();
         for record in records {
             PasswordHash::new(&record.password_hash)
                 .map_err(|_| UsersError::InvalidHash(record.username.clone()))?;
-            insert(
-                &mut users,
-                &record.username,
-                record.display_name,
-                record.role,
-                record.password_hash,
-            )?;
+            insert(&mut users, record, false)?;
         }
         for env_user in env_users {
             let password_hash = hash_password(&env_user.password)?;
-            insert(
-                &mut users,
-                &env_user.username,
-                env_user.display_name,
-                env_user.role,
+            let record = UserRecord {
+                username: env_user.username,
+                display_name: env_user.display_name,
+                role: env_user.role,
+                admin: env_user.admin,
                 password_hash,
-            )?;
+                session_epoch: 0,
+                disabled: false,
+            };
+            insert(&mut users, record, true)?;
         }
-        Ok(UserStore { users })
+        Ok(Self {
+            users: RwLock::new(Arc::new(users)),
+            path: PathBuf::new(),
+            writes: Arc::new(Mutex::new(())),
+            hashing: Arc::new(Semaphore::new(4)),
+            default_password: AtomicBool::new(false),
+        })
+    }
+
+    fn snapshot(&self) -> Arc<Users> {
+        self.users.read().expect("user store lock poisoned").clone()
     }
 
     pub fn len(&self) -> usize {
-        self.users.len()
+        self.snapshot().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.users.is_empty()
+        self.snapshot().is_empty()
     }
 
-    pub fn get(&self, username: &str) -> Option<&User> {
-        self.users
+    pub fn get(&self, username: &str) -> Option<User> {
+        self.snapshot()
             .get(&normalize_username(username))
-            .map(|stored| &stored.user)
+            .map(|stored| stored.user.clone())
+    }
+
+    pub(crate) fn current(&self, actor: &AuthUser) -> Result<User, AppError> {
+        self.get(&actor.username)
+            .filter(|user| !user.disabled && user.session_epoch == actor.session_epoch)
+            .ok_or(AppError::Unauthorized)
+    }
+
+    pub(crate) fn summaries(&self) -> Vec<UserSummary> {
+        let mut users: Vec<_> = self
+            .snapshot()
+            .values()
+            .map(|entry| entry.user.summary())
+            .collect();
+        users.sort_by(|a, b| a.username.cmp(&b.username));
+        users
     }
 
     pub fn authenticate(&self, username: &str, password: &str) -> Option<User> {
-        let stored = self.users.get(&normalize_username(username));
+        let users = self.snapshot();
+        let stored = users.get(&normalize_username(username));
         let hash = stored.map_or(DUMMY_HASH, |stored| stored.password_hash.as_str());
         let verified = Argon2::default()
             .verify_password(password.as_bytes(), hash)
             .is_ok();
-        match stored {
-            Some(stored) if verified => Some(stored.user.clone()),
-            _ => None,
+        stored
+            .filter(|entry| verified && !entry.user.disabled)
+            .map(|entry| entry.user.clone())
+    }
+
+    pub(crate) async fn hash_work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, AppError> {
+        let permit = self
+            .hashing
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| AppError::internal(error.to_string()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|error| AppError::internal(format!("password task failed: {error}")))
+    }
+
+    pub(crate) async fn change(
+        self: &Arc<Self>,
+        actor: AuthUser,
+        admin_only: bool,
+        target: String,
+        kind: &'static str,
+        apply: impl FnOnce(&mut Users, &str) -> Result<(), AppError> + Send + 'static,
+    ) -> Result<User, AppError> {
+        let guard = self.writes.clone().lock_owned().await;
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let current = store.current(&actor)?;
+            if admin_only && !current.admin {
+                return Err(AppError::Forbidden);
+            }
+            let mut users = (*store.snapshot()).clone();
+            let had_admin = users.values().any(active_admin);
+            apply(&mut users, &target)?;
+            if had_admin && !users.values().any(active_admin) {
+                return Err(AppError::Conflict(
+                    "At least one active admin is required".to_owned(),
+                ));
+            }
+            let updated = users.get(&target).ok_or(AppError::NotFound)?.user.clone();
+            store.persist(&users)?;
+            if BUNDLED_LOGINS
+                .iter()
+                .any(|(username, _)| *username == target)
+            {
+                let in_use = !default_passwords_in_use(&users).is_empty();
+                store.default_password.store(in_use, Ordering::Relaxed);
+            }
+            *store.users.write().expect("user store lock poisoned") = Arc::new(users);
+            tracing::info!(
+                target: "audit",
+                actor = %actor.username,
+                target = %target,
+                action = kind
+            );
+            Ok(updated)
+        })
+        .await
+        .map_err(|error| AppError::internal(format!("account task failed: {error}")))?
+    }
+
+    fn persist(&self, users: &Users) -> Result<(), AppError> {
+        let mut records: Vec<_> = users
+            .values()
+            .filter(|entry| !entry.user.managed_by_env)
+            .map(StoredUser::record)
+            .collect();
+        records.sort_by(|a, b| a.username.cmp(&b.username));
+        let bytes = serde_json::to_vec_pretty(&records)
+            .map_err(|error| AppError::internal(error.to_string()))?;
+        let temp = atomic::stage(&self.path, &bytes)
+            .map_err(|error| AppError::internal(error.to_string()))?;
+        atomic::commit(temp, &self.path, true)
+            .map_err(|error| AppError::internal(error.to_string()))
+    }
+
+    pub fn default_password(&self) -> bool {
+        self.default_password.load(Ordering::Relaxed)
+    }
+}
+
+const BUNDLED_LOGINS: [(&str, &str); 2] = [
+    ("staff", "Arkhive@Staff2026"),
+    ("visitor", "Arkhive@Visitor2026"),
+];
+
+fn default_passwords_in_use(users: &Users) -> Vec<&'static str> {
+    BUNDLED_LOGINS
+        .into_iter()
+        .filter(|(username, password)| {
+            users.get(*username).is_some_and(|entry| {
+                Argon2::default()
+                    .verify_password(password.as_bytes(), entry.password_hash.as_str())
+                    .is_ok()
+            })
+        })
+        .map(|(username, _)| username)
+        .collect()
+}
+
+impl User {
+    pub(crate) fn summary(&self) -> UserSummary {
+        UserSummary {
+            username: self.username.clone(),
+            display_name: self.display_name.clone(),
+            role: self.role,
+            admin: self.admin,
+            disabled: self.disabled,
+            managed_by_env: self.managed_by_env,
+        }
+    }
+
+    pub(crate) fn bump_epoch(&mut self) -> Result<(), AppError> {
+        self.session_epoch = self
+            .session_epoch
+            .checked_add(1)
+            .ok_or_else(|| AppError::internal("session epoch exhausted"))?;
+        Ok(())
+    }
+}
+
+impl StoredUser {
+    fn record(&self) -> UserRecord {
+        UserRecord {
+            username: self.user.username.clone(),
+            display_name: self.user.display_name.clone(),
+            role: self.user.role,
+            admin: self.user.admin,
+            disabled: self.user.disabled,
+            session_epoch: self.user.session_epoch,
+            password_hash: self.password_hash.clone(),
         }
     }
 }
 
-fn insert(
-    users: &mut HashMap<String, StoredUser>,
-    username: &str,
-    display_name: String,
-    role: Role,
-    password_hash: String,
-) -> Result<(), UsersError> {
-    let username = normalize_username(username);
+fn active_admin(entry: &StoredUser) -> bool {
+    entry.user.admin && !entry.user.disabled
+}
+
+fn insert(users: &mut Users, record: UserRecord, managed_by_env: bool) -> Result<(), UsersError> {
+    let username = normalize_username(&record.username);
     if username.is_empty() {
         return Err(UsersError::EmptyUsername);
     }
@@ -173,16 +361,23 @@ fn insert(
     if users.contains_key(&username) {
         return Err(UsersError::Duplicate(username));
     }
+    if record.admin && record.role != Role::Staff {
+        return Err(UsersError::InvalidAdmin(username));
+    }
     let user = User {
         username: username.clone(),
-        display_name,
-        role,
+        display_name: record.display_name,
+        role: record.role,
+        session_epoch: record.session_epoch,
+        disabled: record.disabled,
+        admin: record.admin,
+        managed_by_env,
     };
     users.insert(
         username,
         StoredUser {
             user,
-            password_hash,
+            password_hash: record.password_hash,
         },
     );
     Ok(())
@@ -200,6 +395,9 @@ mod tests {
             display_name: format!("{username} display"),
             role,
             password_hash: hash_password(password).unwrap(),
+            session_epoch: 0,
+            disabled: false,
+            admin: false,
         }
     }
 
@@ -207,6 +405,7 @@ mod tests {
         EnvUser {
             username: username.to_owned(),
             password: Zeroizing::new(password.to_owned()),
+            admin: false,
             role,
             display_name: "Env User".to_owned(),
         }
@@ -312,12 +511,18 @@ mod tests {
     }
 
     #[test]
-    fn committed_users_file_has_working_demo_account() {
+    fn committed_users_file_has_two_working_accounts() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/users.json");
         let store = UserStore::load(&path, vec![]).unwrap();
-        let demo = store.authenticate("demo", "Arkhive@Demo2026").unwrap();
-        assert_eq!(demo.role, Role::Staff);
-        assert_eq!(demo.display_name, "Demo User");
-        assert!(store.authenticate("demo", "wrong").is_none());
+        assert_eq!(store.len(), 2);
+        for (username, password, role, display_name) in [
+            ("staff", "Arkhive@Staff2026", Role::Staff, "Staff User"),
+            ("visitor", "Arkhive@Visitor2026", Role::Guest, "Visitor"),
+        ] {
+            let user = store.authenticate(username, password).unwrap();
+            assert_eq!(user.role, role);
+            assert_eq!(user.display_name, display_name);
+            assert!(store.authenticate(username, "wrong").is_none());
+        }
     }
 }

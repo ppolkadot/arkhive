@@ -71,7 +71,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     write_file(&paths.server_cert, &server.chain, false)?;
     write_file(&paths.server_key, &server.key, true)?;
 
-    report(reused, &paths, &server);
+    print_summary(reused, &paths, &server);
     if let Some(path) = cli.env_file {
         let created = create_env_file(&path).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
@@ -138,7 +138,7 @@ fn write_file(path: &Path, contents: &str, private: bool) -> Result<(), Box<dyn 
     Ok(())
 }
 
-fn report(reused: bool, paths: &Paths, server: &ServerPem) {
+fn print_summary(reused: bool, paths: &Paths, server: &ServerPem) {
     let ca_state = if reused { "reused" } else { "created" };
     println!("CA {ca_state}");
     println!("  certificate: {}", paths.ca_cert.display());

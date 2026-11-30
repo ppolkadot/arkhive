@@ -1,5 +1,6 @@
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
+use shared::Role;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lang {
@@ -44,6 +45,10 @@ translations! {
     SignOut => "Sign out", "Sair";
     English => "EN", "EN";
     Portuguese => "PT", "PT";
+    EnglishName => "English", "Inglês";
+    PortugueseName => "Portuguese", "Português";
+    Language => "Language and display", "Idioma e exibição";
+    ReduceMotion => "Reduce motion", "Reduzir movimento";
     Search => "Search documents…", "Buscar documentos…";
     SearchShortcut => "Ctrl+K", "Ctrl+K";
     Recent => "Recent documents", "Documentos recentes";
@@ -55,6 +60,8 @@ translations! {
     Retry => "Retry", "Tentar novamente";
     Guest => "Guest", "Visitante";
     Staff => "Staff", "Equipe";
+    VisitorAccount => "Visitor", "Visitante";
+    StaffAccount => "Staff User", "Usuário da equipe";
     Internal => "Internal", "Interno";
     Public => "Public", "Público";
     Updated => "Updated", "Atualizado";
@@ -67,6 +74,62 @@ translations! {
     Unauthorized => "You are not authorized to perform this action.", "Você não tem autorização para realizar esta ação.";
     SessionExpired => "Your session expired. Sign in again.", "Sua sessão expirou. Entre novamente.";
     NotFound => "Document not found.", "Documento não encontrado.";
+    Forbidden => "You do not have permission for this action.", "Você não tem permissão para esta ação.";
+    Conflict => "The request conflicts with current data.", "A solicitação entra em conflito com os dados atuais.";
+    NewDocument => "New document", "Novo documento";
+    EditDocument => "Edit document", "Editar documento";
+    DocumentTitle => "Title", "Título";
+    Department => "Department", "Departamento";
+    Tags => "One tag per line", "Um marcador por linha";
+    Access => "Access", "Acesso";
+    Write => "Write", "Escrever";
+    Preview => "Preview", "Visualizar";
+    Markdown => "Markdown body", "Conteúdo em Markdown";
+    DiscardQuestion => "Discard unsaved changes?", "Descartar alterações não salvas?";
+    Discard => "Discard changes", "Descartar alterações";
+    KeepEditing => "Keep editing", "Continuar editando";
+    RevisionConflict => "This document changed on the server. Reload it to edit the latest revision.", "Este documento mudou no servidor. Recarregue para editar a versão mais recente.";
+    ReloadDocument => "Reload document", "Recarregar documento";
+    DocumentTaken => "A document with that ID already exists. Try a different title.", "Já existe um documento com esse identificador. Tente outro título.";
+    PublicDocument => "Guest accounts can read public documents.", "Contas de visitante podem ler documentos públicos.";
+    DocumentFields => "Enter a title and department. Use up to 20 tags of 40 characters each.", "Informe título e departamento. Use até 20 marcadores de 40 caracteres cada.";
+    DocumentSize => "The document exceeds the 1 MiB request limit.", "O documento excede o limite de 1 MiB da solicitação.";
+    DocumentSaved => "Document saved.", "Documento salvo.";
+    Profile => "Profile", "Perfil";
+    Users => "Manage accounts", "Gerenciar contas";
+    NewUser => "New account", "Nova conta";
+    DisplayName => "Display name", "Nome de exibição";
+    Role => "Role", "Função";
+    Admin => "Admin", "Admin";
+    Disabled => "Disabled", "Desativada";
+    Enabled => "Active", "Ativa";
+    Managed => "Managed by server configuration", "Gerenciada pela configuração do servidor";
+    InitialPassword => "Initial password (10 to 128 characters)", "Senha inicial (10 a 128 caracteres)";
+    CurrentPassword => "Current password", "Senha atual";
+    NewPassword => "New password (10 to 128 characters)", "Nova senha (10 a 128 caracteres)";
+    ChangePassword => "Change password", "Alterar senha";
+    ResetPassword => "Reset password", "Redefinir senha";
+    PasswordChanged => "Password updated. Previous sessions were revoked.", "Senha atualizada. As sessões anteriores foram encerradas.";
+    Save => "Save", "Salvar";
+    Close => "Close", "Fechar";
+    Edit => "Edit", "Editar";
+    Saved => "Changes saved.", "Alterações salvas.";
+    Create => "Create", "Criar";
+    Cancel => "Cancel", "Cancelar";
+    Dismiss => "Dismiss", "Dispensar";
+    LastAdmin => "At least one active admin is required.", "É necessário manter pelo menos um administrador ativo.";
+    DuplicateUser => "That username is already in use.", "Esse nome de usuário já está em uso.";
+    DefaultPassword => "A bundled account still uses its default password.", "Uma conta incluída ainda usa a senha padrão.";
+    NoAccounts => "No accounts.", "Nenhuma conta.";
+    UsernameRules => "Username (3 to 32 ASCII characters)", "Nome de usuário (3 a 32 caracteres ASCII)";
+    NameRules => "Display name (1 to 60 characters)", "Nome de exibição (1 a 60 caracteres)";
+    DisableConfirm => "Disabling this account ends its active sessions.", "Desativar esta conta encerra as sessões ativas.";
+    ResetConfirm => "Resetting the password ends this account's active sessions.", "Redefinir a senha encerra as sessões ativas desta conta.";
+    AllDepartments => "All", "Todos";
+    ReloadIndex => "Reload", "Recarregar";
+    IndexReloaded => "Documents reloaded.", "Documentos recarregados.";
+    Pin => "Pin document", "Fixar documento";
+    Unpin => "Unpin document", "Desafixar documento";
     BadRequest => "The server rejected the request.", "O servidor rejeitou a solicitação.";
     RateLimited => "Too many requests. Try again in a moment.", "Muitas solicitações. Tente novamente em instantes.";
     ServerError => "The server could not complete the request.", "O servidor não conseguiu concluir a solicitação.";
@@ -82,6 +145,19 @@ translations! {
     Timeout => "The server took too long to respond.", "O servidor demorou demais para responder.";
     InvalidResponse => "The server returned an unexpected response.", "O servidor retornou uma resposta inesperada.";
     WorkerUnavailable => "Networking is unavailable. Restart Arkhive.", "A conexão de rede está indisponível. Reinicie o Arkhive.";
+}
+
+pub(crate) fn account_name(lang: Lang, role: Role, name: &str) -> &str {
+    let key = [
+        (Role::Guest, Key::Guest),
+        (Role::Guest, Key::VisitorAccount),
+        (Role::Staff, Key::StaffAccount),
+    ]
+    .into_iter()
+    .find_map(|(account_role, key)| {
+        (role == account_role && name == t(Lang::En, key)).then_some(key)
+    });
+    key.map_or(name, |key| t(lang, key))
 }
 
 pub fn date(lang: Lang, date: NaiveDate) -> String {
@@ -103,8 +179,9 @@ pub fn date(lang: Lang, date: NaiveDate) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::i18n::{Key, Lang, date, t};
+    use crate::i18n::{Key, Lang, account_name, date, t};
     use chrono::NaiveDate;
+    use shared::Role;
 
     #[test]
     fn translations_cover_every_key() {
@@ -128,5 +205,23 @@ mod tests {
         let updated = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
         assert_eq!(date(Lang::En, updated), "Sep 14, 2026");
         assert_eq!(date(Lang::Pt, updated), "14 set 2026");
+    }
+
+    #[test]
+    fn portuguese_status_translates_bundled_account_names() {
+        assert_eq!(account_name(Lang::Pt, Role::Guest, "Guest"), "Visitante");
+        assert_eq!(account_name(Lang::Pt, Role::Guest, "Visitor"), "Visitante");
+        assert_eq!(
+            account_name(Lang::Pt, Role::Staff, "Staff User"),
+            "Usuário da equipe"
+        );
+        assert_eq!(
+            account_name(Lang::Pt, Role::Staff, "Shift Lead"),
+            "Shift Lead"
+        );
+        assert_eq!(
+            account_name(Lang::En, Role::Staff, "Staff User"),
+            "Staff User"
+        );
     }
 }

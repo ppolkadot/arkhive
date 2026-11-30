@@ -1,9 +1,9 @@
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Ui};
 use shared::Role;
 
-use crate::i18n::{Key, Lang, t};
+use crate::i18n::{Key, Lang, account_name, t};
 use crate::net::User;
-use crate::theme;
+use crate::{icons, theme};
 
 #[derive(Clone, Copy, Default)]
 pub enum Connection {
@@ -13,13 +13,21 @@ pub enum Connection {
     Online,
 }
 
+#[derive(Default)]
+pub struct Actions {
+    pub logout: bool,
+    pub profile: bool,
+    pub admin: bool,
+}
+
 pub fn show(
     ui: &mut Ui,
     lang: &mut Lang,
+    reduce_motion: &mut bool,
     connection: Connection,
     verified: bool,
     user: Option<&User>,
-) -> bool {
+) -> Actions {
     egui::Panel::bottom("status")
         .resizable(false)
         .frame(
@@ -29,6 +37,7 @@ pub fn show(
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                let mut actions = Actions::default();
                 let (key, color) = match connection {
                     Connection::Offline => (Key::Offline, theme::MUTED),
                     Connection::Connecting => (Key::Connecting, theme::ACCENT),
@@ -43,49 +52,81 @@ pub fn show(
                 } else {
                     (Key::Unconnected, theme::MUTED)
                 };
-                theme::chip(ui, t(*lang, key), color);
+                if verified {
+                    theme::chip(
+                        ui,
+                        icons::label(icons::TLS, t(*lang, key), 11.0, color),
+                        color,
+                    );
+                } else {
+                    theme::chip(ui, t(*lang, key), color);
+                }
 
                 if let Some(user) = user {
                     ui.add_space(4.0);
-                    let role = match user.role {
+                    let role = match user.info.role {
                         Role::Guest => Key::Guest,
                         Role::Staff => Key::Staff,
                     };
-                    theme::chip(ui, t(*lang, role), theme::TEXT);
-                    let name = if user.role == Role::Guest
-                        && user.display_name == t(Lang::En, Key::Guest)
-                    {
-                        t(*lang, Key::Guest)
+                    let role = t(*lang, role);
+                    theme::chip(ui, role, theme::TEXT);
+                    let info = &user.info;
+                    let name = if matches!(info.username.as_str(), "guest" | "staff" | "visitor") {
+                        account_name(*lang, info.role, &info.display_name)
                     } else {
-                        &user.display_name
+                        &info.display_name
                     };
-                    ui.add_sized(
-                        egui::vec2(108.0, 20.0),
-                        egui::Label::new(RichText::new(name).size(12.0)).truncate(),
-                    )
-                    .on_hover_text(name);
+                    if info.username != "guest" && !info.managed_by_env {
+                        let profile = ui
+                            .add_sized([110.0, 20.0], icons::action(icons::USER, name).truncate());
+                        actions.profile = profile.on_hover_text(t(*lang, Key::Profile)).clicked();
+                    } else if name != role {
+                        ui.add_sized(
+                            [108.0, 20.0],
+                            egui::Label::new(RichText::new(name).size(12.0)).truncate(),
+                        )
+                        .on_hover_text(name);
+                    }
+                    if info.admin {
+                        actions.admin = ui
+                            .add(icons::action(icons::ADMIN, t(*lang, Key::Admin)))
+                            .on_hover_text(t(*lang, Key::Users))
+                            .clicked();
+                    }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let logout = user.is_some() && ui.button(t(*lang, Key::SignOut)).clicked();
-                    if user.is_some() {
-                        ui.separator();
-                    }
-                    if ui
-                        .selectable_label(*lang == Lang::Pt, t(*lang, Key::Portuguese))
-                        .clicked()
-                    {
-                        *lang = Lang::Pt;
-                    }
-                    if ui
-                        .selectable_label(*lang == Lang::En, t(*lang, Key::English))
-                        .clicked()
-                    {
-                        *lang = Lang::En;
-                    }
-                    logout
-                })
-                .inner
+                    actions.logout = user.is_some()
+                        && ui
+                            .add(icons::action(icons::SIGN_OUT, t(*lang, Key::SignOut)))
+                            .clicked();
+                    let language = t(
+                        *lang,
+                        if *lang == Lang::Pt {
+                            Key::Portuguese
+                        } else {
+                            Key::English
+                        },
+                    );
+                    let current = *lang;
+                    ui.menu_button(
+                        icons::label(icons::LANGUAGE, language, 13.0, theme::TEXT),
+                        |ui| {
+                            ui.selectable_value(lang, Lang::En, t(current, Key::EnglishName));
+                            ui.selectable_value(lang, Lang::Pt, t(current, Key::PortugueseName));
+                            ui.separator();
+                            if ui
+                                .checkbox(reduce_motion, t(*lang, Key::ReduceMotion))
+                                .changed()
+                            {
+                                theme::set_motion(ui.ctx(), *reduce_motion);
+                            }
+                        },
+                    )
+                    .response
+                    .on_hover_text(t(*lang, Key::Language));
+                });
+                actions
             })
             .inner
         })

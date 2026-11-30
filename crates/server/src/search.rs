@@ -7,17 +7,36 @@ const TITLE_EXACT: f64 = 3.0;
 const TITLE_PREFIX: f64 = 2.0;
 const TITLE_FUZZY: f64 = 1.5;
 const TAG: f64 = 2.0;
+const TAG_PREFIX: f64 = 1.25;
+const TAG_FUZZY: f64 = 1.0;
 const DEPARTMENT: f64 = 1.5;
-const BODY: f64 = 1.0;
+const BODY_MAX_EXACT: f64 = 2.5;
+const BODY_PREFIX: f64 = 0.75;
+const BODY_FUZZY: f64 = 0.5;
 
+const PREFIX_MIN_LEN: usize = 3;
 const FUZZY_MIN_LEN: usize = 4;
 const FUZZY_THRESHOLD: f64 = 0.8;
+const STOP_WORDS: &[&str] = &[
+    "de", "da", "do", "das", "dos", "a", "o", "as", "os", "e", "em", "para", "por", "com", "um",
+    "uma", "the", "of", "and", "to", "in", "for", "on", "an",
+];
 
 const SNIPPET_LEN: usize = 160;
 const SNIPPET_LEAD: usize = 40;
 const ELLIPSIS: char = '\u{2026}';
 
 pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchResponse {
+    search_department(index, role, query, limit, None)
+}
+
+pub fn search_department(
+    index: &Index,
+    role: Role,
+    query: &str,
+    limit: usize,
+    department: Option<&str>,
+) -> SearchResponse {
     let query = query.trim();
     let tokens = query_tokens(query);
 
@@ -26,6 +45,7 @@ pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchRes
     } else {
         index
             .visible(role)
+            .filter(|doc| doc.in_department(department))
             .filter_map(|doc| score(doc, &tokens).map(|value| (value, doc)))
             .collect()
     };
@@ -57,7 +77,7 @@ pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchRes
 pub fn query_tokens(query: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     for token in tokenize(&normalize(query)) {
-        if !tokens.contains(&token) {
+        if !STOP_WORDS.contains(&token.as_str()) && !tokens.contains(&token) {
             tokens.push(token);
         }
     }
@@ -67,16 +87,43 @@ pub fn query_tokens(query: &str) -> Vec<String> {
 fn score(doc: &IndexedDoc, tokens: &[String]) -> Option<f64> {
     let mut total = 0.0;
     for token in tokens {
-        let mut token_score = title_score(&doc.title_words, token);
-        if doc.tag_words.contains(token) {
-            token_score += TAG;
-        }
+        let token_len = token.chars().count();
+        let mut token_score = if doc.title_words.contains(token) {
+            TITLE_EXACT
+        } else {
+            approximate_score(
+                &doc.title_words,
+                token,
+                token_len,
+                Some(TITLE_PREFIX),
+                TITLE_FUZZY,
+            )
+        };
+        token_score += if doc.tag_words.contains(token) {
+            TAG
+        } else {
+            approximate_score(
+                &doc.tag_words,
+                token,
+                token_len,
+                (token_len >= PREFIX_MIN_LEN).then_some(TAG_PREFIX),
+                TAG_FUZZY,
+            )
+        };
         if doc.department_words.contains(token) {
             token_score += DEPARTMENT;
         }
-        if let Some(&frequency) = doc.body_terms.get(token) {
-            token_score += BODY * f64::from(frequency).ln_1p();
-        }
+        token_score += if let Some(&frequency) = doc.body_terms.get(token) {
+            f64::from(frequency).ln_1p().clamp(1.0, BODY_MAX_EXACT)
+        } else {
+            approximate_score(
+                doc.body_terms.keys(),
+                token,
+                token_len,
+                (token_len >= PREFIX_MIN_LEN).then_some(BODY_PREFIX),
+                BODY_FUZZY,
+            )
+        };
         if token_score == 0.0 {
             return None;
         }
@@ -85,23 +132,46 @@ fn score(doc: &IndexedDoc, tokens: &[String]) -> Option<f64> {
     Some(total)
 }
 
-fn title_score(words: &[String], token: &str) -> f64 {
-    let fuzzy_allowed = token.chars().count() >= FUZZY_MIN_LEN;
-    let mut best: f64 = 0.0;
+fn approximate_score<'a>(
+    words: impl IntoIterator<Item = &'a String>,
+    token: &str,
+    token_len: usize,
+    prefix: Option<f64>,
+    fuzzy: f64,
+) -> f64 {
+    let mut best = 0.0;
     for word in words {
-        if word == token {
-            return TITLE_EXACT;
+        if let Some(prefix) = prefix
+            && word.starts_with(token)
+        {
+            return prefix;
         }
-        if word.starts_with(token) {
-            best = best.max(TITLE_PREFIX);
-        } else if fuzzy_allowed && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD {
-            best = best.max(TITLE_FUZZY);
+        if best == 0.0 && is_fuzzy_match(token, token_len, word) {
+            best = fuzzy;
         }
     }
     best
 }
 
+fn is_fuzzy_match(token: &str, token_len: usize, word: &str) -> bool {
+    if token_len < FUZZY_MIN_LEN {
+        return false;
+    }
+    let word_len = word.chars().count();
+    token_len.min(word_len) as f64 / token_len.max(word_len) as f64 >= FUZZY_THRESHOLD
+        && normalized_damerau_levenshtein(token, word) >= FUZZY_THRESHOLD
+}
+
 pub fn snippet(body: &str, tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        let mut chars = body.chars();
+        let head: String = chars.by_ref().take(SNIPPET_LEN - 1).collect();
+        let mut result = clean(&head);
+        if chars.next().is_some() {
+            result.push(ELLIPSIS);
+        }
+        return result;
+    }
     let chars: Vec<char> = body.chars().collect();
     let total = chars.len();
     let (normalized, offsets) = normalize_with_offsets(body);
@@ -153,6 +223,18 @@ pub fn snippet(body: &str, tokens: &[String]) -> String {
 }
 
 fn first_match(normalized: &str, tokens: &[String]) -> Option<(usize, usize)> {
+    find_word(normalized, |word| tokens.iter().any(|token| token == word)).or_else(|| {
+        find_word(normalized, |word| {
+            tokens.iter().any(|token| {
+                let token_len = token.chars().count();
+                (token_len >= PREFIX_MIN_LEN && word.starts_with(token.as_str()))
+                    || is_fuzzy_match(token, token_len, word)
+            })
+        })
+    })
+}
+
+fn find_word(normalized: &str, matches: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
     let mut word_start: Option<usize> = None;
     let sentinel = (normalized.len(), ' ');
     for (position, ch) in normalized.char_indices().chain(std::iter::once(sentinel)) {
@@ -160,7 +242,7 @@ fn first_match(normalized: &str, tokens: &[String]) -> Option<(usize, usize)> {
             word_start.get_or_insert(position);
         } else if let Some(start) = word_start.take() {
             let word = &normalized[start..position];
-            if tokens.iter().any(|token| token == word) {
+            if matches(word) {
                 return Some((start, position));
             }
         }
@@ -196,6 +278,7 @@ mod tests {
         body: &str,
     ) -> Document {
         Document {
+            revision: String::new(),
             meta: DocumentMeta {
                 id: id.to_owned(),
                 title: title.to_owned(),
@@ -234,10 +317,34 @@ mod tests {
     }
 
     #[test]
-    fn accent_folding_matches_both_ways() {
+    fn portuguese_queries_fold_accents_and_ignore_stop_words() {
         let index = index_of(vec![public("ferias", "Política de Férias", "texto")]);
-        for query in ["politica ferias", "POLÍTICA FÉRIAS", "política férias"] {
+        for query in [
+            "politica ferias",
+            "POLÍTICA DE FÉRIAS",
+            "a política para as férias",
+        ] {
             assert_eq!(search(&index, Role::Staff, query, 10).total, 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn prefixes_and_typos_match_tags_and_body_with_lower_weights() {
+        let index = index_of(vec![
+            public("body", "Hygiene", "Check the equipment before work."),
+            doc(
+                "tag",
+                "Cleaning",
+                &["equipment"],
+                AccessLevel::Public,
+                (2026, 1, 1),
+                "",
+            ),
+            public("title", "Equipment", ""),
+        ]);
+        for query in ["equip", "equipmnt"] {
+            let response = search(&index, Role::Staff, query, 10);
+            assert_eq!(ids(&response), ["title", "tag", "body"]);
         }
     }
 
@@ -264,7 +371,7 @@ mod tests {
                 (2026, 1, 1),
                 "",
             ),
-            public("c", "Gamma", "delta delta"),
+            public("c", "Gamma", "delta delta delta"),
         ]);
         let title = search(&index, Role::Staff, "alpha", 1);
         assert!((title.hits[0].score - 3.0).abs() < 1e-6);
@@ -273,7 +380,36 @@ mod tests {
         let department = search(&index, Role::Staff, "operations", 1);
         assert!((department.hits[0].score - 1.5).abs() < 1e-6);
         let body = search(&index, Role::Staff, "delta", 1);
-        assert!((body.hits[0].score - 3f32.ln()).abs() < 1e-6);
+        assert!((body.hits[0].score - 4f32.ln()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_body_word_beats_body_prefix() {
+        let index = index_of(vec![
+            public("prefix", "One", "lotes"),
+            public("exact", "Two", "lote"),
+        ]);
+        assert_eq!(
+            ids(&search(&index, Role::Staff, "lote", 10)),
+            ["exact", "prefix"]
+        );
+    }
+
+    #[test]
+    fn short_tokens_need_whole_words_outside_titles() {
+        let index = index_of(vec![
+            public("box", "Caixa", "abrir bandeja"),
+            public("b", "Caixa", "turno b"),
+        ]);
+        assert_eq!(ids(&search(&index, Role::Staff, "caixa b", 10)), ["b"]);
+        assert_eq!(search(&index, Role::Staff, "ba", 10).total, 0);
+    }
+
+    #[test]
+    fn snippet_centres_on_prefix_and_typo_matches() {
+        let body = format!("{} armazenamento seco", "x ".repeat(120));
+        assert!(snippet(&body, &["armazen".to_owned()]).contains("armazenamento"));
+        assert!(snippet(&body, &["armazenamneto".to_owned()]).contains("armazenamento"));
     }
 
     #[test]
@@ -308,9 +444,11 @@ mod tests {
     #[test]
     fn blank_token_query_matches_nothing() {
         let index = index_of(vec![public("a", "Alpha", "x")]);
-        let response = search(&index, Role::Staff, " -- ", 10);
-        assert_eq!(response.total, 0);
-        assert!(response.hits.is_empty());
+        for query in [" -- ", "de das para com", "the and to an"] {
+            let response = search(&index, Role::Staff, query, 10);
+            assert_eq!(response.total, 0);
+            assert!(response.hits.is_empty());
+        }
     }
 
     #[test]
@@ -354,8 +492,10 @@ mod tests {
         assert_eq!(guest.total, 1);
         let staff = search(&index, Role::Staff, "zephyr", 10);
         assert_eq!(staff.total, 2);
-        let guest_title = search(&index, Role::Guest, "plans", 10);
-        assert_eq!(guest_title.total, 0);
+        for query in ["plans", "pla", "palns"] {
+            assert_eq!(search(&index, Role::Guest, query, 10).total, 0);
+            assert_eq!(ids(&search(&index, Role::Staff, query, 10)), ["closed"]);
+        }
     }
 
     #[test]
@@ -370,7 +510,7 @@ mod tests {
 
     #[test]
     fn snippet_keeps_original_accents() {
-        let body = "Introdução geral. A política de férias aplica-se a todos os colaboradores.";
+        let body = "Introdução geral. A política de férias aplica-se a toda a equipe.";
         let text = snippet(body, &["ferias".to_owned()]);
         assert!(text.contains("férias"));
     }
@@ -420,5 +560,21 @@ mod tests {
         let response = search(&index, Role::Staff, "fox", 5);
         assert_eq!(response.hits[0].snippet, "the quick brown fox");
         assert_eq!(response.query, "fox");
+    }
+
+    #[test]
+    fn bundled_documents_are_searchable_and_follow_role_visibility() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/documents");
+        let index = Index::load_dir(&dir).unwrap();
+        assert_eq!(index.visible(Role::Staff).count(), 18);
+        assert_eq!(index.visible(Role::Guest).count(), 12);
+        let public = search(&index, Role::Guest, "política de férias", 10);
+        assert_eq!(public.hits[0].meta.id, "politica-de-ferias");
+        let private = search(&index, Role::Staff, "revisão de faixas salariais", 10);
+        assert_eq!(private.hits[0].meta.id, "faixas-salariais");
+        assert_eq!(
+            search(&index, Role::Guest, "revisão de faixas salariais", 10).total,
+            0
+        );
     }
 }

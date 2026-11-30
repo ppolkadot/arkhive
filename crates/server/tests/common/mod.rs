@@ -12,6 +12,7 @@ use reqwest::{Certificate, Client, Response};
 use serde::de::DeserializeOwned;
 use server::auth::{AUDIENCE, Claims, ISSUER};
 use server::config::{EnvUser, Secrets, ServerConfig};
+use server::users::{UserRecord, hash_password};
 use shared::{LoginResponse, Role};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -22,6 +23,10 @@ pub const STAFF_USER: &str = "staff";
 pub const STAFF_PASSWORD: &str = "Staff-Passw0rd!";
 pub const VISITOR_USER: &str = "visitor";
 pub const VISITOR_PASSWORD: &str = "Visitor-Passw0rd!";
+pub const ADMIN_USER: &str = "operator";
+pub const ADMIN_PASSWORD: &str = "Operator-Passw0rd!";
+pub const EDITOR_USER: &str = "editor";
+pub const EDITOR_PASSWORD: &str = "Editor-Passw0rd!";
 pub const SECRET_WORD: &str = "zephyrcanary";
 
 pub struct Options {
@@ -60,6 +65,33 @@ pub async fn start() -> TestServer {
 }
 
 pub async fn start_with(options: Options) -> TestServer {
+    start_configured(options, true, vec![]).await
+}
+
+pub async fn start_release(allow_guest: bool) -> TestServer {
+    let records = [
+        (ADMIN_USER, ADMIN_PASSWORD, true),
+        (EDITOR_USER, EDITOR_PASSWORD, false),
+    ]
+    .into_iter()
+    .map(|(username, password, admin)| UserRecord {
+        username: username.to_owned(),
+        display_name: username.to_owned(),
+        role: Role::Staff,
+        admin,
+        disabled: false,
+        session_epoch: 0,
+        password_hash: hash_password(password).unwrap(),
+    })
+    .collect();
+    start_configured(Options::default(), allow_guest, records).await
+}
+
+async fn start_configured(
+    options: Options,
+    allow_guest: bool,
+    records: Vec<UserRecord>,
+) -> TestServer {
     install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca().unwrap();
@@ -74,7 +106,7 @@ pub async fn start_with(options: Options) -> TestServer {
     write_documents(&documents_dir);
 
     let users_path = dir.path().join("users.json");
-    fs::write(&users_path, "[]").unwrap();
+    fs::write(&users_path, serde_json::to_vec(&records).unwrap()).unwrap();
 
     let config = ServerConfig {
         host: "127.0.0.1".to_owned(),
@@ -85,6 +117,7 @@ pub async fn start_with(options: Options) -> TestServer {
         users_path,
         token_ttl_minutes: 60,
         login_attempts_per_minute: options.login_attempts,
+        allow_guest,
     };
     let mut env_users = vec![env_user(
         VISITOR_USER,
@@ -142,6 +175,7 @@ fn env_user(username: &str, password: &str, role: Role, display_name: &str) -> E
     EnvUser {
         username: username.to_owned(),
         password: Zeroizing::new(password.to_owned()),
+        admin: false,
         role,
         display_name: display_name.to_owned(),
     }
@@ -210,6 +244,7 @@ pub async fn json<T: DeserializeOwned>(response: Response) -> T {
 pub fn forge_token(secret: &[u8], subject: &str, role: Role, expires_in_secs: i64) -> String {
     let now = chrono::Utc::now().timestamp();
     let claims = Claims {
+        epoch: 0,
         sub: subject.to_owned(),
         role,
         iat: now,
@@ -269,14 +304,14 @@ fn write_documents(dir: &Path) {
                 .to_owned(),
         },
         Fixture {
-            id: "expense-reports".into(),
-            title: "Expense Reports",
+            id: "expense-claims".into(),
+            title: "Expense Claims",
             department: "Finance",
             tags: &["expenses"],
             access: "public",
             updated: "2025-12-01",
             body: format!(
-                "# Expense Reports\n\n**Submit** every receipt within thirty days.\n\n{}Your reimbursement arrives with the next payroll run.\n\n{}",
+                "# Expense Claims\n\n**Submit** every receipt within thirty days.\n\n{}Your reimbursement arrives with the next payroll run.\n\n{}",
                 "Keep digital copies of all documents for the audit trail. ".repeat(6),
                 "Questions go to the finance desk. ".repeat(6),
             ),

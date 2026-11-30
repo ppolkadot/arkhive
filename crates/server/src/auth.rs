@@ -23,6 +23,8 @@ pub struct Claims {
     pub iss: String,
     pub aud: String,
     pub jti: String,
+    #[serde(default)]
+    pub epoch: u64,
 }
 
 pub struct IssuedToken {
@@ -55,11 +57,12 @@ impl TokenService {
         })
     }
 
-    pub fn issue(&self, subject: &str, role: Role) -> Result<IssuedToken, AppError> {
+    pub fn issue(&self, subject: &str, role: Role, epoch: u64) -> Result<IssuedToken, AppError> {
         let issued_at = Utc::now();
         let expires_at = issued_at + self.ttl;
         let claims = Claims {
             sub: subject.to_owned(),
+            epoch,
             role,
             iat: issued_at.timestamp(),
             exp: expires_at.timestamp(),
@@ -91,14 +94,44 @@ pub struct AuthUser {
     pub display_name: String,
     pub role: Role,
     pub expires_at: DateTime<Utc>,
+    pub admin: bool,
+    pub managed_by_env: bool,
+    pub session_epoch: u64,
 }
 
 impl AuthUser {
-    pub fn session_info(&self) -> SessionInfo {
+    pub fn require_staff(&self) -> Result<(), AppError> {
+        if self.role == Role::Staff {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
+    pub fn require_admin(&self) -> Result<(), AppError> {
+        if self.admin {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
+    pub fn require_profile(&self) -> Result<(), AppError> {
+        if self.username == GUEST_USERNAME || self.managed_by_env {
+            Err(AppError::Forbidden)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn session_info(&self, default_password: bool) -> SessionInfo {
         SessionInfo {
             username: self.username.clone(),
             display_name: self.display_name.clone(),
             role: self.role,
+            admin: self.admin,
+            managed_by_env: self.managed_by_env,
+            default_password: self.admin && default_password,
             expires_at: self.expires_at,
         }
     }
@@ -116,20 +149,44 @@ impl FromRequestParts<AppState> for AuthUser {
         let expires_at = DateTime::from_timestamp(claims.exp, 0).ok_or(AppError::Unauthorized)?;
 
         if claims.sub == GUEST_USERNAME {
+            if !state.allow_guest {
+                return Err(AppError::Unauthorized);
+            }
             return Ok(AuthUser {
                 username: GUEST_USERNAME.to_owned(),
                 display_name: GUEST_DISPLAY_NAME.to_owned(),
                 role: Role::Guest,
+                admin: false,
+                managed_by_env: false,
+                session_epoch: 0,
                 expires_at,
             });
         }
         let user = state.users.get(&claims.sub).ok_or(AppError::Unauthorized)?;
+        if user.disabled || user.session_epoch != claims.epoch {
+            return Err(AppError::Unauthorized);
+        }
         Ok(AuthUser {
             username: user.username.clone(),
             display_name: user.display_name.clone(),
             role: user.role,
+            admin: user.admin,
+            managed_by_env: user.managed_by_env,
+            session_epoch: user.session_epoch,
             expires_at,
         })
+    }
+}
+
+pub(crate) struct StaffUser(pub AuthUser);
+
+impl FromRequestParts<AppState> for StaffUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        user.require_staff()?;
+        Ok(Self(user))
     }
 }
 
@@ -150,6 +207,7 @@ mod tests {
         let now = Utc::now().timestamp();
         Claims {
             sub: sub.to_owned(),
+            epoch: 0,
             role: Role::Staff,
             iat: now,
             exp: now + exp_offset,
@@ -171,7 +229,7 @@ mod tests {
     #[test]
     fn issued_token_verifies() {
         let service = TokenService::new(SECRET, 60).unwrap();
-        let issued = service.issue("ada", Role::Staff).unwrap();
+        let issued = service.issue("ada", Role::Staff, 0).unwrap();
         let claims = service.verify(&issued.token).unwrap();
         assert_eq!(claims.sub, "ada");
         assert_eq!(claims.role, Role::Staff);
@@ -184,8 +242,8 @@ mod tests {
     #[test]
     fn every_token_has_a_unique_id() {
         let service = TokenService::new(SECRET, 5).unwrap();
-        let first = service.issue("ada", Role::Staff).unwrap();
-        let second = service.issue("ada", Role::Staff).unwrap();
+        let first = service.issue("ada", Role::Staff, 0).unwrap();
+        let second = service.issue("ada", Role::Staff, 0).unwrap();
         let first = service.verify(&first.token).unwrap();
         let second = service.verify(&second.token).unwrap();
         assert_ne!(first.jti, second.jti);

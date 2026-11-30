@@ -39,9 +39,35 @@ pub struct DocumentMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentListItem {
+    #[serde(flatten)]
+    pub meta: DocumentMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     pub meta: DocumentMeta,
     pub body: String,
+    #[serde(default)]
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentDraft {
+    pub title: String,
+    pub department: String,
+    pub tags: Vec<String>,
+    pub access: AccessLevel,
+    pub body: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DocumentUpdate {
+    #[serde(flatten)]
+    pub draft: DocumentDraft,
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,18 +123,74 @@ pub struct SessionInfo {
     pub username: String,
     pub display_name: String,
     pub role: Role,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub managed_by_env: bool,
+    #[serde(default)]
+    pub default_password: bool,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    pub admin: bool,
+    pub disabled: bool,
+    pub managed_by_env: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CreateUser {
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub admin: bool,
+    pub password: zeroize::Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUser {
+    pub display_name: Option<String>,
+    pub role: Option<Role>,
+    pub admin: Option<bool>,
+    pub disabled: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProfile {
+    pub display_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ResetPassword {
+    pub password: zeroize::Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChangePassword {
+    pub current: zeroize::Zeroizing<String>,
+    pub new: zeroize::Zeroizing<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
     pub version: String,
+    #[serde(default = "guest_allowed_by_default")]
+    pub allow_guest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    Forbidden,
+    Conflict,
     InvalidCredentials,
     Unauthorized,
     TokenExpired,
@@ -122,6 +204,10 @@ pub enum ErrorCode {
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+}
+
+fn guest_allowed_by_default() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -181,6 +267,7 @@ mod tests {
     #[test]
     fn document_round_trip() {
         let document = Document {
+            revision: String::new(),
             meta: DocumentMeta {
                 id: "onboarding".into(),
                 title: "Onboarding".into(),

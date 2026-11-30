@@ -62,12 +62,14 @@ impl Fixture {
             users_path,
             token_ttl_minutes: 60,
             login_attempts_per_minute: 100,
+            allow_guest: true,
         };
         let secrets = Secrets {
             token_secret: Zeroizing::new(vec![42; 32]),
             env_users: vec![EnvUser {
                 username: STAFF.into(),
                 password: Zeroizing::new(PASSWORD.into()),
+                admin: false,
                 role: Role::Staff,
                 display_name: "Staff Tester".into(),
             }],

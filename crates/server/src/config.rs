@@ -57,6 +57,12 @@ pub struct ServerConfig {
     pub users_path: PathBuf,
     pub token_ttl_minutes: u32,
     pub login_attempts_per_minute: u32,
+    #[serde(default = "guest_allowed_by_default")]
+    pub allow_guest: bool,
+}
+
+fn guest_allowed_by_default() -> bool {
+    true
 }
 
 impl Config {
@@ -68,13 +74,33 @@ impl Config {
                 source,
             },
         })?;
-        let config: Config = serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
+        let mut config: Config =
+            serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
+                path: path.to_owned(),
+                source,
+            })?;
+        config.server.validate()?;
+        let absolute = std::path::absolute(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
         })?;
-        config.server.validate()?;
+        let dir = config_dir(&absolute);
+        for relative in [
+            &mut config.server.cert_path,
+            &mut config.server.key_path,
+            &mut config.server.documents_dir,
+            &mut config.server.users_path,
+        ] {
+            if !relative.is_absolute() {
+                *relative = dir.join(&*relative);
+            }
+        }
         Ok(config)
     }
+}
+
+fn config_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
 }
 
 impl ServerConfig {
@@ -95,6 +121,7 @@ pub struct EnvUser {
     pub username: String,
     pub password: Zeroizing<String>,
     pub role: Role,
+    pub admin: bool,
     pub display_name: String,
 }
 
@@ -104,9 +131,16 @@ pub struct Secrets {
 }
 
 impl Secrets {
-    pub fn from_env() -> Result<Secrets, ConfigError> {
-        let token_secret = std::env::var(TOKEN_SECRET_VAR).ok().map(Zeroizing::new);
-        let users = std::env::var(USERS_VAR).ok().map(Zeroizing::new);
+    pub fn from_env(config_path: &Path) -> Result<Secrets, ConfigError> {
+        let (file_secret, file_users) = dotenv_values(config_dir(config_path), Path::new("."))?;
+        let token_secret = std::env::var(TOKEN_SECRET_VAR)
+            .ok()
+            .map(Zeroizing::new)
+            .or(file_secret);
+        let users = std::env::var(USERS_VAR)
+            .ok()
+            .map(Zeroizing::new)
+            .or(file_users);
         Secrets::parse(
             token_secret.as_deref().map(String::as_str),
             users.as_deref().map(String::as_str),
@@ -133,12 +167,29 @@ impl Secrets {
     }
 }
 
-pub fn load_dotenv() -> Result<(), ConfigError> {
-    match dotenvy::dotenv() {
-        Ok(_) => Ok(()),
-        Err(error) if error.not_found() => Ok(()),
-        Err(_) => Err(ConfigError::DotEnv),
+type DotenvValues = (Option<Zeroizing<String>>, Option<Zeroizing<String>>);
+
+fn dotenv_values(config_dir: &Path, working_dir: &Path) -> Result<DotenvValues, ConfigError> {
+    let mut secret = None;
+    let mut users = None;
+    for dir in [config_dir, working_dir] {
+        let entries = match dotenvy::from_path_iter(dir.join(".env")) {
+            Ok(entries) => entries,
+            Err(error) if error.not_found() => continue,
+            Err(_) => return Err(ConfigError::DotEnv),
+        };
+        for entry in entries {
+            let (key, value) = entry.map_err(|_| ConfigError::DotEnv)?;
+            let value = Zeroizing::new(value);
+            match key.as_str() {
+                TOKEN_SECRET_VAR if secret.is_none() => secret = Some(value),
+                USERS_VAR if users.is_none() => users = Some(value),
+                _ => {}
+            }
+        }
+        break;
     }
+    Ok((secret, users))
 }
 
 fn decode_secret(raw: &str) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
@@ -180,10 +231,11 @@ fn parse_env_user(index: usize, entry: &str) -> Result<EnvUser, ConfigError> {
     if password.is_empty() {
         return Err(bad("empty password"));
     }
-    let role = match role.to_ascii_lowercase().as_str() {
-        "guest" => Role::Guest,
-        "staff" => Role::Staff,
-        _ => return Err(bad("role must be guest or staff")),
+    let (role, admin) = match role.to_ascii_lowercase().as_str() {
+        "guest" => (Role::Guest, false),
+        "staff" => (Role::Staff, false),
+        "admin" => (Role::Staff, true),
+        _ => return Err(bad("role must be guest, staff or admin")),
     };
     if display_name.is_empty() {
         return Err(bad("empty display name"));
@@ -192,6 +244,7 @@ fn parse_env_user(index: usize, entry: &str) -> Result<EnvUser, ConfigError> {
         username: username.to_owned(),
         password: Zeroizing::new(password.to_owned()),
         role,
+        admin,
         display_name: display_name.to_owned(),
     })
 }
@@ -267,12 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn env_admin_is_staff_with_account_permissions() {
+        let secrets =
+            Secrets::parse(Some(HEX_SECRET), Some("operator:temporary:admin:Operator")).unwrap();
+        assert_eq!(secrets.env_users[0].role, Role::Staff);
+        assert!(secrets.env_users[0].admin);
+    }
+
+    #[test]
     fn bad_user_entries_are_refused_without_echoing_them() {
         for raw in [
             "alice:pw:staff",
             ":pw:staff:Alice",
             "alice::staff:Alice",
-            "alice:pw:admin:Alice",
+            "alice:pw:owner:Alice",
             "alice:pw:staff: ",
         ] {
             let error = Secrets::parse(Some(HEX_SECRET), Some(raw)).err().unwrap();
@@ -290,8 +351,34 @@ mod tests {
             .unwrap();
         let users = pairs.iter().find(|(key, _)| key == USERS_VAR).unwrap();
         let secrets = Secrets::parse(Some(HEX_SECRET), Some(&users.1)).unwrap();
-        assert_eq!(secrets.env_users.len(), 2);
-        assert_eq!(secrets.env_users[0].display_name, "Alice Example");
+        assert!(secrets.env_users.is_empty());
+    }
+
+    #[test]
+    fn env_users_keep_display_names_with_spaces() {
+        let file = "ARKHIVE_USERS='a:p$1:staff:Shift Lead;b:q:guest:Front Desk'";
+        let pairs: Vec<(String, String)> = dotenvy::from_read_iter(file.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let secrets = Secrets::parse(Some(HEX_SECRET), Some(&pairs[0].1)).unwrap();
+        let users: Vec<_> = secrets
+            .env_users
+            .iter()
+            .map(|user| {
+                (
+                    user.password.as_str(),
+                    user.role,
+                    user.display_name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [
+                ("p$1", Role::Staff, "Shift Lead"),
+                ("q", Role::Guest, "Front Desk")
+            ]
+        );
     }
 
     #[test]
@@ -300,6 +387,69 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("config.example.json"));
+    }
+
+    #[test]
+    fn config_resolves_relative_paths_and_keeps_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+        let paths = [
+            ("cert_path", "certs/server.pem"),
+            ("key_path", "certs/server.key"),
+            ("documents_dir", "data/documents"),
+            ("users_path", "data/users.json"),
+        ];
+        let absolute = dir.path().join("external");
+        for keep_absolute in [false, true] {
+            for (key, relative) in paths {
+                let value = if keep_absolute {
+                    absolute.join(relative)
+                } else {
+                    PathBuf::from(relative)
+                };
+                config["server"][key] = serde_json::json!(value);
+            }
+            let base = if keep_absolute { &absolute } else { dir.path() };
+            let expected = paths.map(|(_, relative)| base.join(relative));
+            fs::write(&path, config.to_string()).unwrap();
+            let config = Config::load(&path).unwrap().server;
+            assert_eq!(
+                [
+                    config.cert_path,
+                    config.key_path,
+                    config.documents_dir,
+                    config.users_path
+                ],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn dotenv_prefers_config_directory_and_falls_back_only_when_missing() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let working_dir = tempfile::tempdir().unwrap();
+        let config_env = config_dir.path().join(".env");
+        fs::write(
+            working_dir.path().join(".env"),
+            format!("{TOKEN_SECRET_VAR}=working"),
+        )
+        .unwrap();
+        fs::write(&config_env, format!("{TOKEN_SECRET_VAR}=config")).unwrap();
+        let read = || dotenv_values(config_dir.path(), working_dir.path());
+        assert_eq!(
+            read().unwrap().0.as_deref().map(String::as_str),
+            Some("config")
+        );
+        fs::write(&config_env, "BROKEN=\"missing quote").unwrap();
+        assert!(matches!(read(), Err(ConfigError::DotEnv)));
+        fs::remove_file(config_env).unwrap();
+        assert_eq!(
+            read().unwrap().0.as_deref().map(String::as_str),
+            Some("working")
+        );
     }
 
     #[test]
