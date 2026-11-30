@@ -795,14 +795,20 @@ fn user_table(ui: &mut Ui, lang: Lang, users: &[UserSummary], username: &str) ->
             .into_iter()
             .zip(widths)
             {
-                ui.add_sized(
-                    [width, theme::CONTROL_SM],
-                    egui::Label::new(
-                        RichText::new(t(lang, key))
-                            .font(theme::medium(theme::text::META))
-                            .color(theme::MUTED),
-                    )
-                    .truncate(),
+                ui.allocate_ui_with_layout(
+                    vec2(width, theme::CONTROL_SM),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(width);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(t(lang, key))
+                                    .font(theme::medium(theme::text::META))
+                                    .color(theme::MUTED),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
             }
             ui.end_row();
@@ -818,7 +824,10 @@ fn user_table(ui: &mut Ui, lang: Lang, users: &[UserSummary], username: &str) ->
                 ui.allocate_ui_with_layout(
                     vec2(widths[3], theme::CONTROL),
                     Layout::left_to_right(Align::Center),
-                    |ui| status(ui, lang, user.disabled),
+                    |ui| {
+                        ui.set_min_width(widths[3]);
+                        status(ui, lang, user.disabled);
+                    },
                 );
                 ui.allocate_ui_with_layout(
                     vec2(widths[4], theme::CONTROL),
@@ -876,8 +885,15 @@ fn row_menu(ui: &mut Ui, lang: Lang, user: &UserSummary, username: &str) -> Opti
 }
 
 fn cell(ui: &mut Ui, value: &str, width: f32) {
-    ui.add_sized([width, theme::CONTROL], egui::Label::new(value).truncate())
-        .on_hover_text(value);
+    ui.allocate_ui_with_layout(
+        vec2(width, theme::CONTROL),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(value).truncate())
+                .on_hover_text(value);
+        },
+    );
 }
 
 #[cfg(test)]
