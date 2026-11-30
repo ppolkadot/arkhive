@@ -1204,6 +1204,10 @@ impl eframe::App for App {
         if status.logout && self.editor.is_none() && self.send(Command::Logout) {
             self.end_session(None);
         }
+        if status.retry && self.user.is_some() && self.send(Command::Health) {
+            self.connection = Connection::Connecting;
+            self.next_health = Some(Instant::now() + HEALTH_INTERVAL);
+        }
         let lang = self.preferences.lang;
         let warning =
             should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed);

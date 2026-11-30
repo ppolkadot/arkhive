@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use eframe::egui::{
-    self, Align, Context, Id, Layout, Modifiers, Response, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, TextStyle, Ui, vec2,
+    self, Align, Context, Frame, Id, Layout, Modifiers, Response, RichText, ScrollArea, Sense,
+    Stroke, TextEdit, TextStyle, Ui, vec2,
 };
 use egui_commonmark::CommonMarkCache;
 use shared::api::{
@@ -23,7 +23,13 @@ const MODAL_MIN_WIDTH: f32 = 560.0;
 const MODAL_MAX_WIDTH: f32 = 1100.0;
 const MODAL_FRACTION: f32 = 0.9;
 const BODY_MIN_ROWS: f32 = 6.0;
+/// Keeps float rounding from making the column scroll by a pixel.
+const BODY_SLACK: f32 = 1.0;
 const TAG_ROWS: usize = 2;
+
+fn body_id() -> Id {
+    Id::unique("editor-body-text")
+}
 /// Access and Tags share a row when the write column is at least this wide.
 const ACCESS_MIN_WIDTH: f32 = 176.0;
 const TAGS_MIN_WIDTH: f32 = 200.0;
@@ -632,20 +638,46 @@ impl Dialog {
                 } else {
                     TextStyle::Body.resolve(ui.style())
                 };
-                let line = ui
-                    .painter()
-                    .layout_no_wrap("M".to_owned(), font.clone(), theme::TEXT)
-                    .size()
-                    .y;
-                let left = viewport - ui.min_rect().height() - theme::space::SM;
-                let rows = (left / line).floor().max(BODY_MIN_ROWS) as usize;
-                let edit = TextEdit::multiline(&mut fields.body)
-                    .font(font)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(rows)
-                    .char_limit(MAX_DOCUMENT_REQUEST_BYTES);
-                let response = ui.add(edit);
-                name(ui, &response, label);
+                // Fill what is left of the column with a fixed frame. Long text scrolls
+                // inside it, so the frame never runs under the footer.
+                let row = ui.fonts_mut(|fonts| fonts.row_height(&font));
+                let margin = ui.spacing().button_padding.y;
+                let shortest = BODY_MIN_ROWS * row + 2.0 * margin;
+                let stroke_width = ui.visuals().widgets.inactive.bg_stroke.width;
+                let left = viewport - ui.min_rect().height() - theme::space::SM - BODY_SLACK;
+                let height = (left - 2.0 * stroke_width - theme::space::XS).max(shortest);
+                let id = body_id();
+                let focused = ui.memory(|memory| memory.has_focus(id));
+                let stroke = if focused {
+                    ui.visuals().selection.stroke
+                } else {
+                    ui.visuals().widgets.inactive.bg_stroke
+                };
+                Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(stroke)
+                    .corner_radius(theme::radius::CONTROL)
+                    .show(ui, |ui| {
+                        ui.set_height(height);
+                        ScrollArea::vertical()
+                            .id_salt("editor-body")
+                            .max_height(height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let edit = TextEdit::multiline(&mut fields.body)
+                                    .id(id)
+                                    .font(font)
+                                    .frame(Frame::new().inner_margin(theme::pad(
+                                        theme::space::SM,
+                                        theme::space::XS,
+                                    )))
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(ui.available_size())
+                                    .char_limit(MAX_DOCUMENT_REQUEST_BYTES);
+                                let response = ui.add(edit);
+                                name(ui, &response, label);
+                            });
+                    });
             });
     }
 
@@ -947,39 +979,90 @@ mod tests {
             })
     }
 
-    /// Body field height in rows, and whether it ends above the footer buttons.
-    fn body_rows(size: egui::Vec2) -> (f32, bool) {
+    struct Body {
+        rows: f32,
+        rect: Rect,
+        painted: Rect,
+        clip: Rect,
+        footer: Rect,
+    }
+
+    /// The body field as drawn: its response rect, the rect painted for its frame
+    /// with the clip it was painted under, and the footer buttons.
+    fn measure_body(size: egui::Vec2) -> Body {
+        use eframe::egui::epaint::Shape;
         let ctx = Context::default();
         ctx.enable_accesskit();
         theme::apply(&ctx);
         let mut editor = Dialog::new(None);
         let output = frames_at(&ctx, &mut editor, size);
-        let body = bounds(&output, "Markdown body").expect("body field");
+        let rect = bounds(&output, "Markdown body").expect("body field");
         let footer = bounds(&output, "Save").expect("save button");
+        let (painted, clip) = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape)
+                    if (shape.rect.min - rect.min).length() < 0.5
+                        && (shape.rect.max - rect.max).length() < 0.5 =>
+                {
+                    Some((shape.rect, clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("painted body frame");
         let mut line = 0.0;
         let mut measured = ctx.run_ui(RawInput::default(), |ui| {
             let font = TextStyle::Body.resolve(ui.style());
-            line = ui
-                .painter()
-                .layout_no_wrap("M".to_owned(), font, theme::TEXT)
-                .size()
-                .y;
+            line = ui.fonts_mut(|fonts| fonts.row_height(&font))
+                + ui.spacing().extra_text_line_spacing;
         });
         measured.textures_delta.clear();
-        (body.height() / line, body.bottom() <= footer.top())
+        Body {
+            rows: rect.height() / line,
+            rect,
+            painted,
+            clip,
+            footer,
+        }
     }
 
     #[test]
     fn the_body_shows_six_rows_at_1100_by_700() {
-        let (rows, visible) = body_rows(vec2(1100.0, 700.0));
-        assert!(rows >= BODY_MIN_ROWS, "{rows} rows");
-        assert!(visible, "body runs under the footer");
+        let body = measure_body(vec2(1100.0, 700.0));
+        assert!(body.rows >= BODY_MIN_ROWS, "{} rows", body.rows);
+        assert!(
+            body.painted.bottom() <= body.clip.bottom(),
+            "body is cut by the column: {:?} under {:?}",
+            body.painted,
+            body.clip
+        );
+        assert!(
+            body.rect.bottom() < body.footer.top(),
+            "body runs under the footer: {:?} {:?}",
+            body.rect,
+            body.footer
+        );
+    }
+
+    #[test]
+    fn the_body_is_never_cut_while_it_has_room_for_six_rows() {
+        for height in (660..=900).step_by(20) {
+            let body = measure_body(vec2(1100.0, height as f32));
+            assert!(body.rows >= BODY_MIN_ROWS, "{height}: {} rows", body.rows);
+            assert!(
+                body.painted.bottom() <= body.clip.bottom(),
+                "{height}: {:?} under {:?}",
+                body.painted,
+                body.clip
+            );
+        }
     }
 
     #[test]
     fn the_body_keeps_six_rows_at_760_by_480_and_may_scroll() {
-        let (rows, _) = body_rows(vec2(760.0, 480.0));
-        assert!(rows >= BODY_MIN_ROWS, "{rows} rows");
+        let body = measure_body(vec2(760.0, 480.0));
+        assert!(body.rows >= BODY_MIN_ROWS, "{} rows", body.rows);
     }
 
     #[test]

@@ -9,10 +9,6 @@ pub const STAR: &str = "\u{e46a}";
 pub const RELOAD: &str = "\u{e094}";
 #[allow(dead_code)]
 pub const EDIT: &str = "\u{e3b4}";
-pub const USER: &str = "\u{e4c2}";
-pub const ADMIN: &str = "\u{e270}";
-pub const SIGN_OUT: &str = "\u{e42a}";
-pub const LANGUAGE: &str = "\u{e4a2}";
 pub const TLS: &str = "\u{e40c}";
 pub const NEW: &str = "\u{e3d4}";
 pub const PRINT: &str = "\u{e3dc}";
@@ -31,8 +27,6 @@ pub const CHECK: &str = "\u{e182}";
 pub const X: &str = "\u{e4f6}";
 pub const EYE: &str = "\u{e220}";
 pub const EYE_SLASH: &str = "\u{e224}";
-// For the display menu in a later phase.
-#[allow(dead_code)]
 pub const GEAR: &str = "\u{e270}";
 pub const CARET_DOWN: &str = "\u{e136}";
 pub const CALENDAR: &str = "\u{e10a}";
