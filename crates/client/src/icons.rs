@@ -1,6 +1,3 @@
-// Glyphs land ahead of the views that use them.
-#![allow(dead_code)]
-
 use eframe::egui::{
     self, Color32, FontFamily, FontId, Response, RichText, Role, Ui, WidgetInfo, WidgetText,
 };
@@ -10,6 +7,7 @@ use crate::theme;
 pub const SEARCH: &str = "\u{e30c}";
 pub const STAR: &str = "\u{e46a}";
 pub const RELOAD: &str = "\u{e094}";
+#[allow(dead_code)]
 pub const EDIT: &str = "\u{e3b4}";
 pub const USER: &str = "\u{e4c2}";
 pub const ADMIN: &str = "\u{e270}";
@@ -33,6 +31,8 @@ pub const CHECK: &str = "\u{e182}";
 pub const X: &str = "\u{e4f6}";
 pub const EYE: &str = "\u{e220}";
 pub const EYE_SLASH: &str = "\u{e224}";
+// For the display menu in a later phase.
+#[allow(dead_code)]
 pub const GEAR: &str = "\u{e270}";
 pub const CARET_DOWN: &str = "\u{e136}";
 pub const CALENDAR: &str = "\u{e10a}";
@@ -85,7 +85,14 @@ pub fn action_button(ui: &mut Ui, icon: &str, text: &str, enabled: bool) -> Resp
 pub fn icon_button(ui: &mut Ui, icon: &str, text: &str, enabled: bool) -> Response {
     let button = egui::Button::new(glyph(icon, theme::ICON_MD, Color32::PLACEHOLDER))
         .min_size(egui::vec2(theme::CONTROL, theme::CONTROL));
-    let response = ui.add_enabled(enabled, button).on_hover_text(text);
+    let response = ui
+        .scope(|ui| {
+            let inset = (theme::CONTROL - theme::ICON_MD) / 2.0;
+            ui.spacing_mut().button_padding = egui::vec2(inset, inset);
+            ui.add_enabled(enabled, button)
+        })
+        .inner
+        .on_hover_text(text);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
     theme::focus_ring(ui, &response, theme::radius::CONTROL);
     response
