@@ -1338,13 +1338,13 @@ impl eframe::App for App {
 }
 
 fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<SearchKey>) {
-    if !available {
+    if !available || egui::Popup::is_any_open(ctx) {
         return (false, None);
     }
     let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
     let focus = ctx.memory(|memory| memory.focused());
     let query_focused = focus.is_none() || focus == Some(search::input_id());
-    if egui::Popup::is_any_open(ctx) || (!query_focused && ctx.text_edit_focused()) {
+    if !query_focused && ctx.text_edit_focused() {
         return (focus_search, None);
     }
     let key = ctx.input_mut(|input| {
@@ -1372,14 +1372,14 @@ enum EditorShortcut {
     Edit,
 }
 
-/// Ctrl+N opens a new document, Ctrl+E the one on screen. Both need staff and no open modal.
+/// Ctrl+N opens a new document, Ctrl+E the one on screen. Both need staff and no open dialog or menu.
 fn read_editor_shortcut(
     ctx: &Context,
     available: bool,
     staff: bool,
     has_document: bool,
 ) -> Option<EditorShortcut> {
-    if !available || !staff {
+    if !available || !staff || egui::Popup::is_any_open(ctx) {
         return None;
     }
     // On macOS Ctrl+N and Ctrl+E move the caret inside text fields.
@@ -1515,6 +1515,32 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcut_leaves_focus_with_an_open_popup() {
+        let context = Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: EguiKey::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx();
+                egui::Popup::open_id(ctx, egui::Id::unique("open-department-menu"));
+                let (focus_search, navigation) = read_search_shortcuts(ctx, true);
+                assert!(!focus_search);
+                assert!(navigation.is_none());
+                assert!(ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)));
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn editor_shortcuts_need_staff_and_no_open_modal() {
         let context = Context::default();
         let ctrl = |key| egui::Event::Key {
@@ -1549,6 +1575,32 @@ mod tests {
         ));
         assert!(read(vec![ctrl(EguiKey::E)], true, true, false).is_none());
         assert!(read(vec![ctrl(EguiKey::E)], true, false, true).is_none());
+    }
+
+    #[test]
+    fn editor_shortcuts_leave_keys_to_an_open_popup() {
+        for key in [EguiKey::N, EguiKey::E] {
+            let context = Context::default();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::CTRL,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx();
+                    egui::Popup::open_id(ctx, egui::Id::unique("open-department-menu"));
+                    assert!(read_editor_shortcut(ctx, true, true, true).is_none());
+                    assert!(ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key)));
+                },
+            );
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
