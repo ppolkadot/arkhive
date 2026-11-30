@@ -116,6 +116,7 @@ struct Archive {
     transfer_label: Option<(Key, String)>,
     results_since: Option<Instant>,
     confirm_delete: Option<String>,
+    viewer_scroll: Option<viewer::Scroll>,
 }
 
 impl Default for Archive {
@@ -142,6 +143,7 @@ impl Default for Archive {
             transfer_label: None,
             results_since: None,
             confirm_delete: None,
+            viewer_scroll: None,
         }
     }
 }
@@ -775,13 +777,30 @@ impl App {
         self.start_transfer(id, command);
     }
 
+    fn is_staff(&self) -> bool {
+        self.user
+            .as_ref()
+            .is_some_and(|user| user.info.role == Role::Staff)
+    }
+
     fn shortcuts_available(&self) -> bool {
-        self.account.is_none() && self.editor.is_none()
+        self.account.is_none() && self.editor.is_none() && self.archive.confirm_delete.is_none()
     }
 
     fn search_keys(&mut self, ctx: &Context, now: Instant) {
-        let (focus_search, key) = read_search_shortcuts(ctx, self.shortcuts_available());
+        let available = self.shortcuts_available();
+        let (focus_search, key) = read_search_shortcuts(ctx, available);
         self.focus_search |= focus_search;
+        if let Some(scroll) = read_viewer_keys(ctx, available, self.archive.query.is_empty()) {
+            self.archive.viewer_scroll = Some(scroll);
+        }
+        if available
+            && self.is_staff()
+            && let Load::Ready(document) = &self.archive.document
+            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::E))
+        {
+            self.editor = Some(editor::Dialog::new(Some(document)));
+        }
         if let Some(key) = key {
             let count = match &self.archive.results {
                 Load::Ready(rows) if !self.archive.refreshing() => rows.len(),
@@ -891,10 +910,7 @@ impl App {
     }
 
     fn archive_ui(&mut self, ui: &mut Ui, lang: Lang, frame: &eframe::Frame) {
-        let staff = self
-            .user
-            .as_ref()
-            .is_some_and(|user| user.info.role == shared::Role::Staff);
+        let staff = self.is_staff();
         let bar = search::bar(
             ui,
             lang,
@@ -986,6 +1002,7 @@ impl App {
             .document_id
             .as_ref()
             .is_some_and(|id| self.pins().contains(id));
+        let was_confirming = self.archive.confirm_delete.is_some();
         let action = viewer::show(
             ui,
             lang,
@@ -998,8 +1015,12 @@ impl App {
                 attachments: &self.archive.attachments,
                 busy: self.archive.attachment_transfer.is_some() || self.attachment_dialog.busy(),
                 confirm_delete: &mut self.archive.confirm_delete,
+                scroll: self.archive.viewer_scroll.take(),
             },
         );
+        if was_confirming && self.archive.confirm_delete.is_none() {
+            self.focus_search = true;
+        }
         if let Some(id) = self.archive.document_id.clone() {
             match action {
                 viewer::Action::Retry => self.open_document(id),
@@ -1315,6 +1336,43 @@ fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<Search
     (focus_search, key)
 }
 
+/// PageUp and PageDown always scroll the viewer. Home and End do too, unless a
+/// non-empty search field needs them for the caret. Ctrl+Home and Ctrl+End always do.
+fn read_viewer_keys(ctx: &Context, available: bool, query_empty: bool) -> Option<viewer::Scroll> {
+    if !available || egui::Popup::is_any_open(ctx) {
+        return None;
+    }
+    let focus = ctx.memory(|memory| memory.focused());
+    let in_search = focus == Some(search::input_id());
+    if focus.is_some() && !in_search && ctx.text_edit_focused() {
+        return None;
+    }
+    let edges = query_empty || !in_search;
+    ctx.input_mut(|input| {
+        [
+            (Modifiers::CTRL, EguiKey::Home, viewer::Scroll::Top, true),
+            (Modifiers::CTRL, EguiKey::End, viewer::Scroll::Bottom, true),
+            (
+                Modifiers::NONE,
+                EguiKey::PageUp,
+                viewer::Scroll::PageUp,
+                true,
+            ),
+            (
+                Modifiers::NONE,
+                EguiKey::PageDown,
+                viewer::Scroll::PageDown,
+                true,
+            ),
+            (Modifiers::NONE, EguiKey::Home, viewer::Scroll::Top, edges),
+            (Modifiers::NONE, EguiKey::End, viewer::Scroll::Bottom, edges),
+        ]
+        .into_iter()
+        .filter(|(.., allowed)| *allowed)
+        .find_map(|(modifiers, key, scroll, _)| input.consume_key(modifiers, key).then_some(scroll))
+    })
+}
+
 fn should_show_password_warning(user: Option<&User>, dismissed: bool) -> bool {
     !dismissed && user.is_some_and(|user| user.info.admin && user.info.default_password)
 }
@@ -1393,6 +1451,68 @@ mod tests {
             assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowDown)));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn page_keys_reach_the_viewer_while_search_has_focus() {
+        let context = Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut text = String::from("soup");
+        let mut frame = |events: Vec<egui::Event>, query_empty: bool| {
+            let mut found = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    found = read_viewer_keys(ui.ctx(), true, query_empty);
+                    let field =
+                        ui.add(egui::TextEdit::singleline(&mut text).id(search::input_id()));
+                    field.request_focus();
+                },
+            );
+            output.textures_delta.clear();
+            found
+        };
+        frame(vec![], false);
+        assert_eq!(
+            frame(vec![key(EguiKey::PageDown, Modifiers::NONE)], false),
+            Some(viewer::Scroll::PageDown)
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::PageUp, Modifiers::NONE)], false),
+            Some(viewer::Scroll::PageUp)
+        );
+        // The caret needs Home and End while the field holds text.
+        assert_eq!(frame(vec![key(EguiKey::End, Modifiers::NONE)], false), None);
+        assert_eq!(
+            frame(vec![key(EguiKey::Home, Modifiers::NONE)], false),
+            None
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::End, Modifiers::CTRL)], false),
+            Some(viewer::Scroll::Bottom)
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::Home, Modifiers::CTRL)], false),
+            Some(viewer::Scroll::Top)
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::End, Modifiers::NONE)], true),
+            Some(viewer::Scroll::Bottom)
+        );
+        assert_eq!(
+            read_viewer_keys(&context, false, true),
+            None,
+            "a modal blocks the keys"
+        );
     }
 
     #[test]

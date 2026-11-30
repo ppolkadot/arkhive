@@ -55,7 +55,9 @@ translations! {
     Results => "Search results", "Resultados da busca";
     NoDocuments => "No documents available.", "Nenhum documento disponível.";
     NoResults => "No documents match your search.", "Nenhum documento corresponde à busca.";
-    SelectDocument => "Select a document.", "Selecione um documento.";
+    SelectDocument => "Select a document", "Selecione um documento";
+    HintBrowse => "Browse results", "Navegar pelos resultados";
+    HintOpen => "Open document", "Abrir documento";
     Loading => "Loading…", "Carregando…";
     Retry => "Retry", "Tentar novamente";
     Guest => "Guest", "Visitante";
@@ -78,7 +80,7 @@ translations! {
     PublicAttachments => "Visitors can download these files.", "Visitantes podem baixar estes arquivos.";
     SaveAttachment => "Save as", "Salvar como";
     DeleteAttachment => "Delete", "Excluir";
-    ConfirmDeleteAttachment => "Confirm deletion", "Confirmar exclusão";
+    DeleteAttachmentNote => "This cannot be undone.", "Esta ação não pode ser desfeita.";
     UploadingFile => "Uploading", "Enviando";
     SavingFile => "Saving", "Salvando";
     DeletingFile => "Deleting", "Excluindo";
@@ -102,6 +104,7 @@ translations! {
     Conflict => "The request conflicts with current data.", "A solicitação entra em conflito com os dados atuais.";
     NewDocument => "New document", "Novo documento";
     EditDocument => "Edit document", "Editar documento";
+    EditShortcut => "Ctrl+E", "Ctrl+E";
     DocumentTitle => "Title", "Título";
     Department => "Department", "Departamento";
     Tags => "One tag per line", "Um marcador por linha";
