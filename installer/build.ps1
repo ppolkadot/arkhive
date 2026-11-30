@@ -1,3 +1,7 @@
+param(
+    [string]$OutputDirectory
+)
+
 $ErrorActionPreference = 'Stop'
 
 $isccCommand = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -20,17 +24,42 @@ if (-not $iscc) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+$isccArgs = @()
+if ($OutputDirectory) {
+    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+    $isccArgs += "/O$outputPath"
+}
+$isccArgs += Join-Path $PSScriptRoot 'arkhive.iss'
+
+$previousEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$separator = [char]0x1f
+$rustFlags = @(
+    if ($null -ne $previousEncodedFlags) {
+        $previousEncodedFlags.Split([char[]]@($separator), [StringSplitOptions]::RemoveEmptyEntries)
+    } elseif ($env:RUSTFLAGS) {
+        $env:RUSTFLAGS.Split([char[]]' ', [StringSplitOptions]::RemoveEmptyEntries)
+    }
+)
+
+$rustFlags += @(
+    "--remap-path-prefix=$($root.Replace('/', '\'))=/arkhive"
+    "--remap-path-prefix=$($root.Replace('\', '/'))=/arkhive"
+    '--remap-path-scope=object'
+)
+
 Push-Location -LiteralPath $root
 try {
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join $separator
     cargo build --release --target x86_64-pc-windows-msvc --target-dir target --bin arkhive-server --bin arkhive-client --bin arkhive-certgen
     if ($LASTEXITCODE -ne 0) {
         throw "Cargo release build failed with exit code $LASTEXITCODE."
     }
 
-    & $iscc (Join-Path $PSScriptRoot 'arkhive.iss')
+    & $iscc @isccArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
     }
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags
     Pop-Location
 }
