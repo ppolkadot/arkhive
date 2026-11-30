@@ -11,6 +11,8 @@ pub enum Action {
     Retry,
     Pin,
     Edit,
+    Print,
+    CopyReference,
 }
 
 pub fn show(
@@ -59,7 +61,7 @@ pub fn show(
                     .show(ui, |ui| {
                         Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
                             ui.set_max_width(ui.available_width().min(760.0));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let pin = ui
                                     .add(search::pin_button(pinned))
                                     .on_hover_text(search::pin_label(lang, pinned));
@@ -79,6 +81,12 @@ pub fn show(
                                         .clicked()
                                 {
                                     action = Action::Edit;
+                                }
+                                if ui.button(t(lang, Key::Print)).clicked() {
+                                    action = Action::Print;
+                                }
+                                if ui.button(t(lang, Key::CopyReference)).clicked() {
+                                    action = Action::CopyReference;
                                 }
                             });
                             header(ui, lang, document);
@@ -107,6 +115,18 @@ fn header(ui: &mut Ui, lang: Lang, document: &Document) {
         .size(13.0)
         .color(theme::MUTED),
     );
+    if let Some(due) = meta.review_due {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("{} {}", t(lang, Key::ReviewDate), date(lang, due)))
+                    .size(13.0)
+                    .color(theme::MUTED),
+            );
+            if meta.is_overdue(chrono::Utc::now().date_naive()) {
+                theme::chip(ui, t(lang, Key::Overdue), theme::ERROR);
+            }
+        });
+    }
     ui.horizontal_wrapped(|ui| {
         let access = match meta.access {
             AccessLevel::Public => Key::Public,
@@ -117,4 +137,21 @@ fn header(ui: &mut Ui, lang: Lang, document: &Document) {
             theme::chip(ui, tag, theme::MUTED);
         }
     });
+}
+
+pub fn reference(title: &str, id: &str) -> String {
+    format!("{title} ({id})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_includes_title_and_id() {
+        assert_eq!(
+            reference("Revisão diária", "daily-review"),
+            "Revisão diária (daily-review)"
+        );
+    }
 }

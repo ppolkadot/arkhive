@@ -65,6 +65,13 @@ translations! {
     Internal => "Internal", "Interno";
     Public => "Public", "Público";
     Updated => "Updated", "Atualizado";
+    Review => "Review", "Revisão";
+    ReviewDate => "Review date", "Data de revisão";
+    Overdue => "Overdue", "Vencida";
+    CopyReference => "Copy reference", "Copiar referência";
+    ReferenceCopied => "Reference copied.", "Referência copiada.";
+    Print => "Print", "Imprimir";
+    PrintFailed => "Could not open the print view.", "Não foi possível abrir a versão para impressão.";
     Verified => "TLS 1.3 verified", "TLS 1.3 verificado";
     Unconnected => "Not connected", "Sem conexão";
     Connecting => "Connecting…", "Conectando…";
@@ -92,7 +99,7 @@ translations! {
     ReloadDocument => "Reload document", "Recarregar documento";
     DocumentTaken => "A document with that ID already exists. Try a different title.", "Já existe um documento com esse identificador. Tente outro título.";
     PublicDocument => "Guest accounts can read public documents.", "Contas de visitante podem ler documentos públicos.";
-    DocumentFields => "Enter a title and department. Use up to 20 tags of 40 characters each.", "Informe título e departamento. Use até 20 marcadores de 40 caracteres cada.";
+    DocumentFields => "Enter a title and department. Use up to 20 tags of 40 characters each and YYYY-MM-DD for the review date.", "Informe título e departamento. Use até 20 marcadores de 40 caracteres cada e YYYY-MM-DD para a data de revisão.";
     DocumentSize => "The document exceeds the 1 MiB request limit.", "O documento excede o limite de 1 MiB da solicitação.";
     DocumentSaved => "Document saved.", "Documento salvo.";
     Profile => "Profile", "Perfil";

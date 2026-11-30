@@ -290,7 +290,7 @@ fn validate_date(front: &str, meta: &DocumentMeta) -> Result<(), ParseError> {
 
     let DateField { updated } = serde_json::from_str(front)
         .map_err(|error| ParseError::InvalidMetadata(error.to_string()))?;
-    if updated.len() != 10 || updated != meta.updated.to_string() {
+    if shared::parse_iso_date(&updated) != Some(meta.updated) {
         return Err(ParseError::InvalidMetadata(
             "updated must use YYYY-MM-DD".to_owned(),
         ));
@@ -366,8 +366,18 @@ mod tests {
                 tags: vec![],
                 access,
                 updated: chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                review_due: None,
             },
             body: "body".to_owned(),
+        }
+    }
+
+    #[test]
+    fn rejects_noncanonical_and_impossible_review_dates() {
+        for value in ["2028-2-29", "02028-02-29", "2027-02-29"] {
+            let mut meta = serde_json::from_str::<serde_json::Value>(META).unwrap();
+            meta["review_due"] = serde_json::json!(value);
+            assert!(parse_document(&doc_text(&meta.to_string(), "body")).is_err());
         }
     }
 

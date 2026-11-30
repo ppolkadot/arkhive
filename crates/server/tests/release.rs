@@ -710,3 +710,51 @@ async fn blank_department_filter_lists_everything() {
     assert!(!all.is_empty());
     assert_eq!(all.len(), blank.len());
 }
+
+#[tokio::test]
+async fn review_dates_distinguish_missing_null_and_invalid() {
+    let server = start_release(true).await;
+    let staff = server.staff_token().await;
+    let mut body = draft("Review schedule", "First version");
+    body["review_due"] = json!("2028-02-29");
+    let response = request(&server, Method::POST, "/documents", Some(&staff), &body).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let document: Document = json(response).await;
+    assert_eq!(
+        serde_json::to_value(&document.meta).unwrap()["review_due"],
+        "2028-02-29"
+    );
+
+    let path = "/documents/review-schedule";
+    let update = edit(&document, "Updated version");
+    let response = request(&server, Method::PUT, path, Some(&staff), &update).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document: Document = json(response).await;
+    assert_eq!(
+        serde_json::to_value(&document.meta).unwrap()["review_due"],
+        "2028-02-29"
+    );
+
+    let mut update = edit(&document, "Clear review date");
+    for invalid in ["2028-2-29", "02028-02-29", "2027-02-29"] {
+        update["review_due"] = json!(invalid);
+        assert_eq!(
+            request(&server, Method::PUT, path, Some(&staff), &update)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    update["review_due"] = Value::Null;
+    let response = request(&server, Method::PUT, path, Some(&staff), &update).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document: Document = json(response).await;
+    assert!(
+        serde_json::to_value(&document.meta)
+            .unwrap()
+            .get("review_due")
+            .is_none()
+    );
+    let saved = fs::read_to_string(server.dir.path().join("documents/review-schedule.md")).unwrap();
+    assert!(!saved.contains("review_due"));
+}
