@@ -76,7 +76,7 @@ pub fn show(
             );
             left.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
             connection_status(&mut left, *lang, connection, user.is_some(), &mut actions);
-            if verified {
+            if verified && matches!(connection, Connection::Online) {
                 left.add_space(theme::space::SM);
                 tls_tag(&mut left, *lang, compact);
             }
@@ -566,6 +566,7 @@ mod tests {
         bar.frames(3, vec![]);
         assert!(bar.shown("Offline · retrying"), "{:?}", bar.texts);
         assert!(bar.shown("Retry now"));
+        assert!(!bar.shown("TLS 1.3 verified"), "no TLS claim while offline");
         bar.click("Retry now");
         assert!(bar.actions.retry);
     }
