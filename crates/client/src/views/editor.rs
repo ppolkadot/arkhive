@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use eframe::egui::{
-    self, Align, Context, Frame, Id, Layout, Modifiers, Response, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, TextStyle, Ui, vec2,
+    self, Align, Context, Id, Layout, Modifiers, Response, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, TextStyle, Ui, vec2,
 };
 use egui_commonmark::CommonMarkCache;
 use shared::api::{
@@ -13,6 +13,7 @@ use shared::{
 
 use crate::i18n::{Key, Lang, date, t};
 use crate::net::{DocumentSave, NetError};
+use crate::theme::{name, plain_button};
 use crate::views::viewer;
 use crate::{icons, theme};
 
@@ -23,6 +24,10 @@ const MODAL_MAX_WIDTH: f32 = 1100.0;
 const MODAL_FRACTION: f32 = 0.9;
 const BODY_MIN_ROWS: f32 = 6.0;
 const TAG_ROWS: usize = 2;
+/// Access and Tags share a row when the write column is at least this wide.
+const ACCESS_MIN_WIDTH: f32 = 176.0;
+const TAGS_MIN_WIDTH: f32 = 200.0;
+const ACCESS_SHARE: f32 = 0.4;
 
 pub enum Action {
     Close,
@@ -436,38 +441,17 @@ impl Dialog {
 
     /// Replaces the buttons while the form stays visible but disabled.
     fn discard_bar(&mut self, ui: &mut Ui, lang: Lang, discard: Discard) -> Option<Action> {
-        let mut action = None;
-        Frame::new()
-            .fill(theme::ERROR_BG)
-            .stroke(Stroke::new(1.0, theme::ERROR_BORDER))
-            .corner_radius(theme::radius::CONTROL)
-            .inner_margin(theme::pad(theme::space::MD, theme::space::SM))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::danger_button(ui, t(lang, Key::Discard), true).clicked() {
-                        self.discard = None;
-                        action = self.discard_action(discard);
-                    }
-                    let keep = plain_button(ui, t(lang, Key::KeepEditing), true);
-                    if self.keep_focus {
-                        keep.request_focus();
-                        self.keep_focus = false;
-                    }
-                    if keep.clicked() {
-                        self.discard = None;
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(t(lang, Key::DiscardQuestion)).color(theme::TEXT),
-                            )
-                            .truncate(),
-                        );
-                    });
-                });
-            });
-        action
+        match theme::discard_bar(ui, lang, &mut self.keep_focus) {
+            Some(true) => {
+                self.discard = None;
+                self.discard_action(discard)
+            }
+            Some(false) => {
+                self.discard = None;
+                None
+            }
+            None => None,
+        }
     }
 
     fn body(&mut self, ui: &mut Ui, lang: Lang, side: bool, departments: &[String]) {
@@ -555,7 +539,7 @@ impl Dialog {
             .id_salt("editor-write")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(theme::space::MD, theme::space::MD);
+                ui.spacing_mut().item_spacing = vec2(theme::space::MD, theme::space::SM);
                 let label = t(lang, Key::DocumentTitle);
                 theme::form_field(ui, &required(label), None, message(errors.title), |ui| {
                     let edit = TextEdit::singleline(&mut fields.title)
@@ -604,55 +588,33 @@ impl Dialog {
                     );
                 });
 
-                let caption = match fields.access {
-                    AccessLevel::Internal => Key::InternalDocument,
-                    AccessLevel::Public => Key::PublicDocument,
-                };
-                theme::form_field(
-                    ui,
-                    t(lang, Key::Access),
-                    Some(t(lang, caption)),
-                    None,
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.radio_value(
-                                &mut fields.access,
-                                AccessLevel::Internal,
-                                t(lang, Key::Internal),
-                            );
-                            ui.radio_value(
-                                &mut fields.access,
-                                AccessLevel::Public,
-                                t(lang, Key::Public),
-                            );
-                        });
-                    },
-                );
-
-                let label = t(lang, Key::Tags);
-                theme::form_field(ui, label, None, message(errors.tags), |ui| {
-                    let edit = TextEdit::multiline(&mut fields.tags)
-                        .id(Field::Tags.id())
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(TAG_ROWS)
-                        .char_limit(MAX_TAGS * (MAX_TAG_LEN + 1));
-                    let response = ui.add(edit);
-                    name(ui, &response, label);
-                    take_focus(focus, Field::Tags, &response);
-                    let count = split_tags(&fields.tags).len();
-                    let color = if count > MAX_TAGS {
-                        theme::ERROR
-                    } else {
-                        theme::MUTED
-                    };
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        ui.label(
-                            RichText::new(format!("{count} / {MAX_TAGS}"))
-                                .size(theme::text::META)
-                                .color(color),
+                let width = ui.available_width();
+                if access_beside_tags(width) {
+                    let gap = ui.spacing().item_spacing.x;
+                    let access = ((width - gap) * ACCESS_SHARE).max(ACCESS_MIN_WIDTH);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(access, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_width(access);
+                                access_field(ui, lang, fields);
+                            },
+                        );
+                        let rest = width - gap - access;
+                        ui.allocate_ui_with_layout(
+                            vec2(rest, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_width(rest);
+                                tags_field(ui, lang, fields, message(errors.tags), focus);
+                            },
                         );
                     });
-                });
+                } else {
+                    access_field(ui, lang, fields);
+                    tags_field(ui, lang, fields, message(errors.tags), focus);
+                }
 
                 let label = t(lang, Key::Markdown);
                 ui.horizontal(|ui| {
@@ -675,7 +637,7 @@ impl Dialog {
                     .layout_no_wrap("M".to_owned(), font.clone(), theme::TEXT)
                     .size()
                     .y;
-                let left = viewport - ui.min_rect().height() - theme::space::LG;
+                let left = viewport - ui.min_rect().height() - theme::space::SM;
                 let rows = (left / line).floor().max(BODY_MIN_ROWS) as usize;
                 let edit = TextEdit::multiline(&mut fields.body)
                     .font(font)
@@ -751,6 +713,70 @@ impl Dialog {
     }
 }
 
+fn access_beside_tags(width: f32) -> bool {
+    width >= ACCESS_MIN_WIDTH + TAGS_MIN_WIDTH + theme::space::MD
+}
+
+fn access_field(ui: &mut Ui, lang: Lang, fields: &mut Fields) {
+    let caption = match fields.access {
+        AccessLevel::Internal => Key::InternalDocument,
+        AccessLevel::Public => Key::PublicDocument,
+    };
+    theme::form_field(
+        ui,
+        t(lang, Key::Access),
+        Some(t(lang, caption)),
+        None,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(
+                    &mut fields.access,
+                    AccessLevel::Internal,
+                    t(lang, Key::Internal),
+                );
+                ui.radio_value(
+                    &mut fields.access,
+                    AccessLevel::Public,
+                    t(lang, Key::Public),
+                );
+            });
+        },
+    );
+}
+
+fn tags_field(
+    ui: &mut Ui,
+    lang: Lang,
+    fields: &mut Fields,
+    error: Option<&str>,
+    focus: &mut Option<Field>,
+) {
+    let label = t(lang, Key::Tags);
+    theme::form_field(ui, label, None, error, |ui| {
+        let edit = TextEdit::multiline(&mut fields.tags)
+            .id(Field::Tags.id())
+            .desired_width(f32::INFINITY)
+            .desired_rows(TAG_ROWS)
+            .char_limit(MAX_TAGS * (MAX_TAG_LEN + 1));
+        let response = ui.add(edit);
+        name(ui, &response, label);
+        take_focus(focus, Field::Tags, &response);
+        let count = split_tags(&fields.tags).len();
+        let color = if count > MAX_TAGS {
+            theme::ERROR
+        } else {
+            theme::MUTED
+        };
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.label(
+                RichText::new(format!("{count} / {MAX_TAGS}"))
+                    .size(theme::text::META)
+                    .color(color),
+            );
+        });
+    });
+}
+
 fn required(label: &str) -> String {
     format!("{label} *")
 }
@@ -761,19 +787,6 @@ fn pane_label(ui: &mut Ui, text: &str) {
             .font(theme::medium(theme::text::META))
             .color(theme::MUTED),
     );
-}
-
-fn plain_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    let response = ui.add_enabled(enabled, egui::Button::new(text));
-    theme::focus_ring(ui, &response, theme::radius::CONTROL);
-    response
-}
-
-/// Names a widget for screen readers. The visible label is a plain label above it.
-fn name(ui: &Ui, response: &Response, label: &str) {
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_label(label);
-    });
 }
 
 fn take_focus(focus: &mut Option<Field>, field: Field, response: &Response) {
@@ -901,6 +914,79 @@ mod tests {
             .filter(|(_, node)| node.role() == role)
             .filter_map(|(_, node)| Some((node.label()?.to_owned(), node.is_disabled())))
             .collect()
+    }
+
+    fn frames_at(ctx: &Context, editor: &mut Dialog, size: egui::Vec2) -> egui::FullOutput {
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            output = ctx.run_ui(input, |ui| {
+                editor.show(ui.ctx(), Lang::En, true, &[]);
+            });
+            output.textures_delta.clear();
+        }
+        output
+    }
+
+    fn bounds(output: &egui::FullOutput, label: &str) -> Option<Rect> {
+        output
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|update| update.nodes.iter())
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .map(|b| {
+                Rect::from_min_max(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            })
+    }
+
+    /// Body field height in rows, and whether it ends above the footer buttons.
+    fn body_rows(size: egui::Vec2) -> (f32, bool) {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx);
+        let mut editor = Dialog::new(None);
+        let output = frames_at(&ctx, &mut editor, size);
+        let body = bounds(&output, "Markdown body").expect("body field");
+        let footer = bounds(&output, "Save").expect("save button");
+        let mut line = 0.0;
+        let mut measured = ctx.run_ui(RawInput::default(), |ui| {
+            let font = TextStyle::Body.resolve(ui.style());
+            line = ui
+                .painter()
+                .layout_no_wrap("M".to_owned(), font, theme::TEXT)
+                .size()
+                .y;
+        });
+        measured.textures_delta.clear();
+        (body.height() / line, body.bottom() <= footer.top())
+    }
+
+    #[test]
+    fn the_body_shows_six_rows_at_1100_by_700() {
+        let (rows, visible) = body_rows(vec2(1100.0, 700.0));
+        assert!(rows >= BODY_MIN_ROWS, "{rows} rows");
+        assert!(visible, "body runs under the footer");
+    }
+
+    #[test]
+    fn the_body_keeps_six_rows_at_760_by_480_and_may_scroll() {
+        let (rows, _) = body_rows(vec2(760.0, 480.0));
+        assert!(rows >= BODY_MIN_ROWS, "{rows} rows");
+    }
+
+    #[test]
+    fn access_and_tags_share_a_row_only_when_the_column_is_wide_enough() {
+        assert!(access_beside_tags(414.0));
+        assert!(access_beside_tags(459.0));
+        assert!(!access_beside_tags(380.0));
     }
 
     #[test]

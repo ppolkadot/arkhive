@@ -181,6 +181,7 @@ pub struct App {
     login_error: Option<Key>,
     login_pending: bool,
     focus_login: bool,
+    login: login::State,
     focus_search: bool,
     icon: Option<egui::TextureHandle>,
     user: Option<User>,
@@ -188,6 +189,8 @@ pub struct App {
     editor: Option<editor::Dialog>,
     /// Widget to focus again once the editor closes.
     editor_opener: Option<egui::Id>,
+    /// Widget to focus again once the accounts dialog closes.
+    account_opener: Option<egui::Id>,
     print_dir: Option<tempfile::TempDir>,
     attachment_dialog: dialog::Dialog,
     password_warning_dismissed: bool,
@@ -279,12 +282,14 @@ impl App {
             login_error,
             login_pending: false,
             focus_login: true,
+            login: login::State::default(),
             focus_search: false,
             icon,
             user: None,
             account: None,
             editor: None,
             editor_opener: None,
+            account_opener: None,
             print_dir: None,
             attachment_dialog: dialog::Dialog::default(),
             password_warning_dismissed: false,
@@ -364,6 +369,7 @@ impl App {
         self.login_pending = false;
         self.login_error = error;
         self.focus_login = true;
+        self.login.reset();
         self.archive = Archive::default();
     }
 
@@ -1116,7 +1122,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|(server, allowed)| server != self.server.trim() || *allowed);
         let action = login::show(
-            ui.ctx(),
+            ui,
             lang,
             login::View {
                 server: &mut self.server,
@@ -1130,6 +1136,7 @@ impl App {
                 focus: std::mem::take(&mut self.focus_login),
                 icon: self.icon.as_ref(),
             },
+            &mut self.login,
         );
         if let Some(action) = action {
             self.submit(action, ui.ctx());
@@ -1294,6 +1301,13 @@ impl eframe::App for App {
                     self.send(Command::SaveDocument(save));
                 }
             }
+        }
+        if let Some(account) = &self.account {
+            self.account_opener = account.opener();
+        } else if let Some(opener) = self.account_opener.take()
+            && self.user.is_some()
+        {
+            ui.ctx().memory_mut(|memory| memory.request_focus(opener));
         }
         if let Some(editor) = &self.editor {
             self.editor_opener = editor.opener();

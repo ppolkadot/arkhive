@@ -322,6 +322,47 @@ pub fn danger_button(ui: &mut Ui, text: impl Into<WidgetText>, enabled: bool) ->
     response
 }
 
+/// Default button with the keyboard focus ring.
+pub fn plain_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let response = ui.add_enabled(enabled, egui::Button::new(text));
+    focus_ring(ui, &response, radius::CONTROL);
+    response
+}
+
+/// Inline bar that replaces a form footer while asking to drop unsaved changes.
+/// `Some(true)` discards, `Some(false)` keeps editing. `focus_keep` moves focus to
+/// Keep editing once.
+pub fn discard_bar(ui: &mut Ui, lang: Lang, focus_keep: &mut bool) -> Option<bool> {
+    let mut choice = None;
+    Frame::new()
+        .fill(ERROR_BG)
+        .stroke(Stroke::new(1.0, ERROR_BORDER))
+        .corner_radius(radius::CONTROL)
+        .inner_margin(pad(space::MD, space::SM))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if danger_button(ui, t(lang, Key::Discard), true).clicked() {
+                    choice = Some(true);
+                }
+                let keep = plain_button(ui, t(lang, Key::KeepEditing), true);
+                if std::mem::take(focus_keep) {
+                    keep.request_focus();
+                }
+                if keep.clicked() {
+                    choice = Some(false);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(t(lang, Key::DiscardQuestion)).color(TEXT))
+                            .truncate(),
+                    );
+                });
+            });
+        });
+    choice
+}
+
 pub fn modal(id: Id) -> egui::Modal {
     egui::Modal::new(id)
         .backdrop_color(Color32::from_black_alpha(180))
@@ -332,6 +373,13 @@ pub fn modal(id: Id) -> egui::Modal {
                 .corner_radius(radius::CARD)
                 .inner_margin(pad_all(space::XL)),
         )
+}
+
+/// Names a widget for screen readers. The visible label is a plain label above it.
+pub fn name(ui: &Ui, response: &Response, label: &str) {
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(label);
+    });
 }
 
 /// Label above the control, then helper text or an error below it.
