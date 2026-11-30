@@ -141,6 +141,7 @@ pub struct App {
 }
 
 pub fn run(config: Result<ClientConfig, ConfigError>) -> eframe::Result {
+    crate::print::purge();
     let lang = Lang::from_locale(sys_locale::get_locale().as_deref());
     let icon = image::load_from_memory_with_format(theme::ICON, image::ImageFormat::Png)
         .ok()
@@ -271,7 +272,9 @@ impl App {
     }
 
     fn end_session(&mut self, error: Option<Key>) {
-        self.user = None;
+        if self.user.take().is_some() {
+            crate::print::purge();
+        }
         self.account = None;
         self.editor = None;
         self.password_warning_dismissed = false;
@@ -733,6 +736,21 @@ impl App {
                 viewer::Action::Edit => {
                     if let Load::Ready(document) = &self.archive.document {
                         self.editor = Some(editor::Dialog::new(Some(document)));
+                    }
+                }
+                viewer::Action::Print => {
+                    if let Load::Ready(document) = &self.archive.document
+                        && crate::print::open(lang, document).is_err()
+                    {
+                        self.archive.reload_message = Some(Notice::new(Key::PrintFailed, true));
+                    }
+                }
+                viewer::Action::CopyReference => {
+                    if let Load::Ready(document) = &self.archive.document {
+                        ui.ctx()
+                            .copy_text(viewer::reference(&document.meta.title, &id));
+                        self.archive.reload_message =
+                            Some(Notice::new(Key::ReferenceCopied, false));
                     }
                 }
                 viewer::Action::None => {}

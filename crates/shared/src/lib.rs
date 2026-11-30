@@ -3,7 +3,7 @@ pub mod api;
 use std::fmt;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +36,44 @@ pub struct DocumentMeta {
     pub tags: Vec<String>,
     pub access: AccessLevel,
     pub updated: NaiveDate,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_date",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_due: Option<NaiveDate>,
+}
+
+impl DocumentMeta {
+    pub fn is_overdue(&self, today: NaiveDate) -> bool {
+        self.review_due.is_some_and(|due| due < today)
+    }
+}
+
+pub fn parse_iso_date(value: &str) -> Option<NaiveDate> {
+    if value.len() != 10 {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    (date.to_string() == value).then_some(date)
+}
+
+fn deserialize_optional_date<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NaiveDate>, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    value
+        .map(|value| {
+            parse_iso_date(&value)
+                .ok_or_else(|| serde::de::Error::custom("review_due must use YYYY-MM-DD"))
+        })
+        .transpose()
+}
+
+fn deserialize_review_due<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<NaiveDate>>, D::Error> {
+    deserialize_optional_date(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +98,12 @@ pub struct DocumentDraft {
     pub department: String,
     pub tags: Vec<String>,
     pub access: AccessLevel,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_review_due",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_due: Option<Option<NaiveDate>>,
     pub body: String,
 }
 
@@ -275,6 +319,7 @@ mod tests {
                 tags: vec!["hr".into(), "intro".into()],
                 access: AccessLevel::Internal,
                 updated: NaiveDate::from_ymd_opt(2026, 3, 14).unwrap(),
+                review_due: parse_iso_date("2026-04-14"),
             },
             body: "Welcome".into(),
         };
@@ -282,6 +327,36 @@ mod tests {
         assert!(json.contains("\"access\":\"internal\""));
         assert!(json.contains("\"updated\":\"2026-03-14\""));
         assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), document);
+        assert!(json.contains("\"review_due\":\"2026-04-14\""));
+    }
+
+    #[test]
+    fn legacy_metadata_omits_review_date_and_overdue_is_strict() {
+        let legacy = r#"{"id":"guide","title":"Guide","department":"Operations","tags":[],"access":"public","updated":"2026-02-02"}"#;
+        let mut meta = serde_json::from_str::<DocumentMeta>(legacy).unwrap();
+        let due = parse_iso_date("2026-02-03").unwrap();
+        assert_eq!(serde_json::to_string(&meta).unwrap(), legacy);
+        assert!(!meta.is_overdue(due));
+        meta.review_due = Some(due);
+        assert!(!meta.is_overdue(due.pred_opt().unwrap()));
+        assert!(!meta.is_overdue(due));
+        assert!(meta.is_overdue(due.succ_opt().unwrap()));
+    }
+
+    #[test]
+    fn review_date_draft_preserves_all_three_wire_states() {
+        let mut wire = serde_json::json!({
+            "title":"Guide","department":"Operations","tags":[],"access":"public","body":""
+        });
+        for expected in [None, Some(None), Some(parse_iso_date("2026-04-14"))] {
+            match expected {
+                None => {}
+                Some(date) => wire["review_due"] = serde_json::json!(date),
+            }
+            let draft: DocumentDraft = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(draft.review_due, expected);
+            assert_eq!(serde_json::to_value(draft).unwrap(), wire);
+        }
     }
 
     #[test]

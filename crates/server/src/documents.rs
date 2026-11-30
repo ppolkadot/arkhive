@@ -7,7 +7,7 @@ use axum::routing::{post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use shared::api::{DOCUMENTS, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS};
-use shared::{Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role};
+use shared::{Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role, parse_iso_date};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::Mutex;
@@ -71,7 +71,7 @@ impl DocumentStore {
             require_current_staff(&users, &actor)?;
             let mut index = Index::load_dir(&store.dir)
                 .map_err(|error| AppError::internal(format!("cannot index documents: {error}")))?;
-            let (id, path, replace) = match target {
+            let (id, path, replace, previous_review_due) = match target {
                 Some((id, expected)) => {
                     let (document, path) = index.source(&id).ok_or(AppError::NotFound)?;
                     if document.revision != expected {
@@ -79,7 +79,7 @@ impl DocumentStore {
                             "Document revision has changed".to_owned(),
                         ));
                     }
-                    (id, path.to_owned(), true)
+                    (id, path.to_owned(), true, document.meta.review_due)
                 }
                 None => {
                     let id = slug(&draft.title);
@@ -87,7 +87,7 @@ impl DocumentStore {
                         return Err(AppError::Conflict("Document ID already exists".to_owned()));
                     }
                     let path = store.dir.join(format!("{id}.md"));
-                    (id, path, false)
+                    (id, path, false, None)
                 }
             };
             let meta = DocumentMeta {
@@ -97,6 +97,7 @@ impl DocumentStore {
                 tags: draft.tags,
                 access: draft.access,
                 updated: Utc::now().date_naive(),
+                review_due: draft.review_due.unwrap_or(previous_review_due),
             };
             let text = format!(
                 "---\n{}\n---\n{}",
@@ -211,6 +212,13 @@ fn validate(mut draft: DocumentDraft) -> Result<DocumentDraft, AppError> {
     text(&mut draft.department, MAX_DEPARTMENT_NAME, "department")?;
     if draft.tags.len() > MAX_TAGS {
         return Err(AppError::bad_request("Too many tags"));
+    }
+    if draft
+        .review_due
+        .flatten()
+        .is_some_and(|date| parse_iso_date(&date.to_string()).is_none())
+    {
+        return Err(AppError::bad_request("review_due must use YYYY-MM-DD"));
     }
     for tag in &mut draft.tags {
         text(tag, MAX_TAG_LEN, "tag")?;

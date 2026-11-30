@@ -15,6 +15,7 @@ eframe = { version = "0.37.0", default-features = false, features = ["accesskit"
 egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 hex.workspace = true
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 ring.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -24,6 +25,7 @@ shared.workspace = true
 sys-locale = "0.3.2"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+webbrowser = "1.2.7"
 x509-parser = "0.18.1"
 zeroize.workspace = true
 
