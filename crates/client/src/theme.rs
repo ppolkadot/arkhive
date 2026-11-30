@@ -4,10 +4,10 @@
 use chrono::NaiveDate;
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Id, Margin,
-    Response, RichText, Stroke, StrokeKind, TextStyle, Theme, Ui, WidgetText,
+    Response, RichText, Role, Stroke, StrokeKind, TextStyle, Theme, Ui, WidgetInfo, WidgetText,
 };
 
-use crate::i18n::{Key, Lang, date, t};
+use crate::i18n::{Key, Lang, short_date, t};
 use crate::icons;
 
 pub const BG: Color32 = Color32::from_rgb(11, 11, 12);
@@ -47,6 +47,9 @@ pub mod radius {
 
 pub mod text {
     pub const META: f32 = 12.0;
+    /// Line heights for list rows, so two-line snippets fit a fixed row.
+    pub const META_LINE: f32 = 15.0;
+    pub const BODY_LINE: f32 = 18.0;
     pub const UI: f32 = 13.0;
     pub const BODY: f32 = 14.0;
     pub const READ: f32 = 15.0;
@@ -56,6 +59,9 @@ pub mod text {
 }
 
 pub const CONTROL: f32 = 28.0;
+pub const CONTROL_SM: f32 = 24.0;
+/// Accent bar on the edge of a selected row.
+pub const SELECTION_BAR: f32 = 3.0;
 pub const XXL_CONTROL: f32 = 32.0;
 pub const ICON_SM: f32 = 14.0;
 pub const ICON_MD: f32 = 16.0;
@@ -386,18 +392,29 @@ pub fn review_stamp(ui: &mut Ui, lang: Lang, due: NaiveDate, overdue: bool) -> R
     } else {
         (icons::CALENDAR, MUTED)
     };
-    let mut text = format!("{} {}", t(lang, Key::Review), date(lang, due));
+    let today = chrono::Local::now().date_naive();
+    let mut text = format!("{} {}", t(lang, Key::Review), short_date(lang, due, today));
     if overdue {
         text.push_str(" · ");
         text.push_str(t(lang, Key::Overdue));
     }
-    ui.label(icons::label(glyph, &text, text::META, color))
+    let response = ui.label(icons::label(glyph, &text, text::META, color));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+    response
+}
+
+fn chip_label(ui: &Ui, text: &str) -> std::sync::Arc<egui::Galley> {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), medium(text::META), TEXT)
+}
+
+/// Width [`selectable_chip`] takes for this text.
+pub fn chip_width(ui: &Ui, text: &str) -> f32 {
+    chip_label(ui, text).size().x + space::LG
 }
 
 pub fn selectable_chip(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
-    let content = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), medium(text::META), TEXT);
+    let content = chip_label(ui, text);
     let size = content.size() + egui::vec2(space::LG, space::SM);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));

@@ -159,6 +159,62 @@ async fn snippets_contain_the_match_and_stay_short() {
     assert!(!snippet.contains(['#', '*', '`', '\n']), "{snippet}");
 }
 
+fn highlighted(snippet: &str, range: (u32, u32)) -> String {
+    snippet
+        .chars()
+        .skip(range.0 as usize)
+        .take((range.1 - range.0) as usize)
+        .collect()
+}
+
+#[tokio::test]
+async fn highlight_marks_the_match_inside_the_snippet() {
+    let server = start().await;
+    let response = staff_search(&server, "reimbursement").await;
+    let hit = &response.hits[0];
+    let range = hit.highlight.expect("highlight");
+    assert_eq!(highlighted(&hit.snippet, range), "reimbursement");
+
+    let response = staff_search(&server, "ferias").await;
+    let hit = &response.hits[0];
+    let range = hit.highlight.expect("highlight");
+    assert_eq!(
+        highlighted(&hit.snippet, range).to_lowercase(),
+        "f\u{e9}rias"
+    );
+}
+
+#[tokio::test]
+async fn heading_and_next_paragraph_are_separated() {
+    let server = start().await;
+    let response = staff_search(&server, "submit").await;
+    let hit = &response.hits[0];
+    assert_eq!(hit.meta.id, "expense-claims");
+    assert!(
+        hit.snippet
+            .starts_with("Expense Claims \u{b7} Submit every receipt"),
+        "{}",
+        hit.snippet
+    );
+    assert_eq!(
+        highlighted(&hit.snippet, hit.highlight.expect("highlight")),
+        "Submit"
+    );
+}
+
+#[tokio::test]
+async fn highlight_is_optional_on_the_wire() {
+    let server = start().await;
+    let token = server.staff_token().await;
+    let body: serde_json::Value = json(server.search("pasword", &token).await).await;
+    let mut older = body.clone();
+    for hit in older["hits"].as_array_mut().unwrap() {
+        hit.as_object_mut().unwrap().remove("highlight");
+    }
+    let parsed: SearchResponse = serde_json::from_value(older).unwrap();
+    assert!(parsed.hits.iter().all(|hit| hit.highlight.is_none()));
+}
+
 #[tokio::test]
 async fn snippet_keeps_original_accents() {
     let server = start().await;

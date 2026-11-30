@@ -49,7 +49,7 @@ translations! {
     PortugueseName => "Portuguese", "Português";
     Language => "Language and display", "Idioma e exibição";
     ReduceMotion => "Reduce motion", "Reduzir movimento";
-    Search => "Search documents…", "Buscar documentos…";
+    Search => "Search", "Buscar";
     SearchShortcut => "Ctrl+K", "Ctrl+K";
     Recent => "Recent documents", "Documentos recentes";
     Results => "Search results", "Resultados da busca";
@@ -154,6 +154,13 @@ translations! {
     IndexReloaded => "Documents reloaded.", "Documentos recarregados.";
     Pin => "Pin document", "Fixar documento";
     Unpin => "Unpin document", "Desafixar documento";
+    PinnedTip => "Pinned. Click to unpin", "Fixado. Clique para desafixar";
+    Pinned => "Pinned", "Fixados";
+    RecentGroup => "Recent", "Recentes";
+    ClearSearch => "Clear search", "Limpar busca";
+    SearchAllDepartments => "Search all departments", "Buscar em todos os departamentos";
+    GuestPublicOnly => "Visitors see public documents only", "Visitantes veem apenas documentos públicos";
+    MoreDepartments => "More", "Mais";
     PayloadTooLarge => "The request exceeds the size limit.", "A solicitação excede o limite de tamanho.";
     UnsupportedAttachmentType => "Unsupported file type. Use PNG, JPG, JPEG, PDF, TXT or CSV.", "Tipo de arquivo não aceito. Use PNG, JPG, JPEG, PDF, TXT ou CSV.";
     AttachmentLimitReached => "This document already has 10 attachments.", "Este documento já tem 10 anexos.";
@@ -188,26 +195,36 @@ pub(crate) fn account_name(lang: Lang, role: Role, name: &str) -> &str {
     key.map_or(name, |key| t(lang, key))
 }
 
+const PT_MONTHS: [&str; 12] = [
+    "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+];
+
 pub fn date(lang: Lang, date: NaiveDate) -> String {
     match lang {
         Lang::En => date.format("%b %-d, %Y").to_string(),
-        Lang::Pt => {
-            let months = [
-                "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
-            ];
-            format!(
-                "{} {} {}",
-                date.day(),
-                months[date.month0() as usize],
-                date.year()
-            )
-        }
+        Lang::Pt => format!(
+            "{} {} {}",
+            date.day(),
+            PT_MONTHS[date.month0() as usize],
+            date.year()
+        ),
+    }
+}
+
+/// Same as [`date`] without the year when it is the current one.
+pub fn short_date(lang: Lang, value: NaiveDate, today: NaiveDate) -> String {
+    if value.year() != today.year() {
+        return date(lang, value);
+    }
+    match lang {
+        Lang::En => value.format("%b %-d").to_string(),
+        Lang::Pt => format!("{} {}", value.day(), PT_MONTHS[value.month0() as usize]),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::i18n::{Key, Lang, account_name, date, t};
+    use crate::i18n::{Key, Lang, account_name, date, short_date, t};
     use chrono::NaiveDate;
     use shared::Role;
 
@@ -233,6 +250,17 @@ mod tests {
         let updated = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
         assert_eq!(date(Lang::En, updated), "Sep 14, 2026");
         assert_eq!(date(Lang::Pt, updated), "14 set 2026");
+    }
+
+    #[test]
+    fn short_dates_drop_only_the_current_year() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let this_year = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+        let last_year = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+        assert_eq!(short_date(Lang::En, this_year, today), "Sep 4");
+        assert_eq!(short_date(Lang::Pt, this_year, today), "4 set");
+        assert_eq!(short_date(Lang::En, last_year, today), "Dec 31, 2025");
+        assert_eq!(short_date(Lang::Pt, last_year, today), "31 dez 2025");
     }
 
     #[test]

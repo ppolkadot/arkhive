@@ -125,6 +125,9 @@ pub struct SearchHit {
     pub meta: DocumentMeta,
     pub score: f32,
     pub snippet: String,
+    /// Start and end of the matched word, in characters of `snippet`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

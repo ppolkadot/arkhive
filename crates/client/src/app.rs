@@ -35,6 +35,8 @@ struct Preferences {
     reduce_motion: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pins: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    results_width: Option<f32>,
 }
 
 fn startup_settings(
@@ -56,6 +58,9 @@ fn startup_settings(
             reduce_motion: saved
                 .as_ref()
                 .is_some_and(|preferences| preferences.reduce_motion),
+            results_width: saved
+                .as_ref()
+                .and_then(|preferences| preferences.results_width),
             pins: saved.map_or_else(BTreeMap::new, |preferences| preferences.pins),
         },
     )
@@ -937,8 +942,34 @@ impl App {
                 scroll_to,
                 pins: self.pins(),
                 waiting: self.archive.results_since.map(|since| since.elapsed()),
+                width: self.preferences.results_width,
+                filtered: self.archive.department.is_some(),
+                guest: self
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.info.role == shared::Role::Guest),
             },
         );
+        if let Some(width) = actions.width
+            && self
+                .preferences
+                .results_width
+                .is_none_or(|saved| (saved - width).abs() >= 1.0)
+        {
+            self.preferences.results_width = Some(width);
+        }
+        if actions.clear_search {
+            self.archive.query.clear();
+            self.query_changed(Instant::now());
+            self.focus_search = true;
+        }
+        if actions.all_departments {
+            self.archive.department = None;
+            self.archive.selection.clear();
+            self.archive.reselect = None;
+            self.archive.scroll_to = Some(0);
+            self.fetch_results();
+        }
         if let Some(index) = actions.selected {
             self.open_row(index);
             self.focus_search = true;
@@ -1385,6 +1416,18 @@ mod tests {
     }
 
     #[test]
+    fn results_width_is_saved_and_older_preferences_still_load() {
+        let mut storage = PreferencesStorage(Some("(lang:Pt)".to_owned()));
+        let (_, mut preferences) = startup_settings(None, Some(&storage), Lang::En);
+        assert_eq!(preferences.lang, Lang::Pt);
+        assert_eq!(preferences.results_width, None);
+        preferences.results_width = Some(412.0);
+        eframe::set_value(&mut storage, PREFERENCES, &preferences);
+        let (_, reopened) = startup_settings(None, Some(&storage), Lang::En);
+        assert_eq!(reopened.results_width, Some(412.0));
+    }
+
+    #[test]
     fn config_wins_over_legacy_preferences_and_only_language_is_saved() {
         let mut storage = PreferencesStorage(Some(
             r#"(server_url:"https://old:8443",username:"previous",lang:En)"#.to_owned(),
@@ -1422,6 +1465,7 @@ mod tests {
         ResultRow {
             meta,
             snippet: None,
+            highlight: None,
         }
     }
 
