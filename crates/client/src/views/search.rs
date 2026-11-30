@@ -308,15 +308,31 @@ fn row(ui: &mut Ui, lang: Lang, row: &ResultRow, selected: bool, height: f32) ->
         painter.galley(badge_rect.min + egui::vec2(6.0, 1.5), badge, theme::MUTED);
         meta_width -= badge_width + 8.0;
     }
+    let mut metadata = format!("{} · {}", row.meta.department, date(lang, row.meta.updated));
+    let mut color = theme::MUTED;
+    if let Some(due) = row.meta.review_due {
+        let format = match lang {
+            Lang::En => "%m/%d/%y",
+            Lang::Pt => "%d/%m/%y",
+        };
+        metadata.push_str(&format!(
+            " · {} {}",
+            t(lang, Key::Review),
+            due.format(format)
+        ));
+        if row.meta.is_overdue(chrono::Utc::now().date_naive()) {
+            color = theme::ERROR;
+        }
+    }
     let meta = line(
         ui,
-        format!("{} · {}", row.meta.department, date(lang, row.meta.updated)),
+        metadata,
         egui::FontId::proportional(12.0),
-        theme::MUTED,
+        color,
         meta_width,
         1,
     );
-    painter.galley(start + egui::vec2(0.0, 21.0), meta, theme::MUTED);
+    painter.galley(start + egui::vec2(0.0, 21.0), meta, color);
     if let Some(snippet) = row.snippet.as_ref().filter(|text| !text.is_empty()) {
         let snippet = line(
             ui,

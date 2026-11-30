@@ -31,6 +31,37 @@ async fn request(
     req.send().await.unwrap()
 }
 
+async fn upload(
+    server: &TestServer,
+    path: &str,
+    token: Option<&str>,
+    parts: &[(&str, &[u8])],
+) -> Response {
+    let boundary = "arkhive-test-file-boundary";
+    let mut body = Vec::new();
+    for (name, bytes) in parts {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let mut request = server
+        .client
+        .post(server.url(path))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request.send().await.unwrap()
+}
+
 fn draft(title: &str, body: &str) -> Value {
     json!({"title":title, "department":"Operations", "tags":["handbook"], "access":"internal", "body":body})
 }
@@ -55,96 +86,287 @@ async fn create(server: &TestServer, token: &str, title: &str, body: &str) -> Do
 }
 
 #[tokio::test]
-async fn new_endpoints_enforce_role_and_account_permissions() {
-    let server = start_release(true).await;
+async fn role_matrix() {
+    let server = common::start_with_accounts(
+        vec![
+            common::record(VISITOR_USER, VISITOR_PASSWORD, Role::Guest, false),
+            common::record(EDITOR_USER, EDITOR_PASSWORD, Role::Staff, false),
+            common::record(ADMIN_USER, ADMIN_PASSWORD, Role::Staff, true),
+            common::record("target", "target-password", Role::Guest, false),
+        ],
+        "",
+    )
+    .await;
     let guest = server.guest_token().await;
-    let staff = server.login_token(EDITOR_USER, EDITOR_PASSWORD).await;
-    let admin = server.login_token(ADMIN_USER, ADMIN_PASSWORD).await;
-    for (token, statuses, suffix, current) in [
-        (None, [401; 10], "anonymous", ""),
-        (
-            Some(guest.as_str()),
-            [200, 403, 403, 403, 403, 403, 403, 403, 403, 403],
-            "guest",
-            "",
-        ),
-        (
-            Some(staff.as_str()),
-            [200, 204, 403, 403, 403, 403, 200, 200, 201, 200],
-            "staff",
-            EDITOR_PASSWORD,
-        ),
-        (
-            Some(admin.as_str()),
-            [200, 204, 200, 201, 200, 204, 200, 200, 201, 200],
-            "admin",
-            ADMIN_PASSWORD,
-        ),
+    let visitor = server.login_token(VISITOR_USER, VISITOR_PASSWORD).await;
+    let editor = server.login_token(EDITOR_USER, EDITOR_PASSWORD).await;
+    let operator = server.login_token(ADMIN_USER, ADMIN_PASSWORD).await;
+    let roles = [
+        ("anonymous", None),
+        ("guest", Some(guest.as_str())),
+        ("visitor", Some(visitor.as_str())),
+        ("editor", Some(editor.as_str())),
+        ("operator", Some(operator.as_str())),
+    ];
+    let document = "/documents/password-policy";
+    let files = "/documents/vpn-guide/files";
+    let files_dir = server.dir.path().join("documents/files/vpn-guide");
+    fs::create_dir_all(&files_dir).unwrap();
+    for name in [
+        "matrix.txt",
+        "anonymous.txt",
+        "guest.txt",
+        "visitor.txt",
+        "editor.txt",
+        "operator.txt",
     ] {
-        let title = format!("Document {suffix}");
-        let path = format!("/documents/document-{suffix}");
-        let account = "/users/new-user";
-        let endpoints = [
-            (Method::GET, "/departments", Value::Null),
-            (Method::POST, "/admin/reload", Value::Null),
-            (Method::GET, "/users", Value::Null),
-            (
-                Method::POST,
-                "/users",
-                json!({"username":"new-user","display_name":"New User","role":"guest","password":"initial-password"}),
-            ),
-            (
-                Method::PATCH,
-                account,
-                json!({"display_name":"Updated User"}),
-            ),
-            (
-                Method::POST,
-                "/users/new-user/password",
-                json!({"password":"reset-password"}),
-            ),
-            (Method::PATCH, "/me", json!({"display_name":"New Name"})),
-        ];
-        for ((method, url, body), status) in endpoints.into_iter().zip(statuses) {
-            let response = request(&server, method.clone(), url, token, &body).await;
-            assert_eq!(
-                response.status().as_u16(),
-                status,
-                "{suffix} {method} {url}"
-            );
-        }
-        let changed = request(
-            &server,
+        fs::write(files_dir.join(name), "Guide").unwrap();
+    }
+    let rows = [
+        (
+            Method::GET,
+            "/departments",
+            Value::Null,
+            [401, 200, 200, 200, 200],
+        ),
+        (
+            Method::POST,
+            "/admin/reload",
+            Value::Null,
+            [401, 403, 403, 204, 204],
+        ),
+        (
+            Method::GET,
+            "/users",
+            Value::Null,
+            [401, 403, 403, 403, 200],
+        ),
+        (
+            Method::POST,
+            "/users",
+            json!({"username":"new-user","display_name":"New User","role":"guest","password":"initial-password"}),
+            [401, 403, 403, 403, 201],
+        ),
+        (
+            Method::PATCH,
+            "/users/target",
+            json!({"display_name":"Updated User"}),
+            [401, 403, 403, 403, 200],
+        ),
+        (
+            Method::POST,
+            "/users/target/password",
+            json!({"password":"reset-password"}),
+            [401, 403, 403, 403, 204],
+        ),
+        (
+            Method::PATCH,
+            "/me",
+            json!({"display_name":"New Name"}),
+            [401, 403, 200, 200, 200],
+        ),
+        (
             Method::PUT,
             "/me/password",
-            token,
-            &json!({"current":current,"new":"updated-password"}),
-        )
-        .await;
-        assert_eq!(changed.status().as_u16(), statuses[7], "{suffix} password");
-        let renewed = if changed.status().is_success() {
-            Some(json::<LoginResponse>(changed).await.token)
-        } else {
-            None
-        };
-        let token = renewed.as_deref().or(token);
-        let created = request(
-            &server,
+            json!({"current":"unused","new":"short"}),
+            [401, 403, 400, 400, 400],
+        ),
+        (
             Method::POST,
             "/documents",
-            token,
-            &draft(&title, "First version"),
-        )
-        .await;
-        assert_eq!(created.status().as_u16(), statuses[8], "{suffix} create");
-        let body = if created.status().is_success() {
-            edit(&json(created).await, "Second version")
-        } else {
-            json!({"title":title,"department":"Operations","tags":[],"access":"internal","body":"Second version","revision":"outdated"})
-        };
-        let updated = request(&server, Method::PUT, &path, token, &body).await;
-        assert_eq!(updated.status().as_u16(), statuses[9], "{suffix} edit");
+            draft("Matrix document", "First version"),
+            [401, 403, 403, 201, 201],
+        ),
+        (
+            Method::PUT,
+            document,
+            draft("Matrix update", "Second version"),
+            [401, 403, 403, 200, 200],
+        ),
+        (Method::GET, files, Value::Null, [401, 200, 200, 200, 200]),
+        (Method::POST, files, Value::Null, [401, 403, 403, 201, 201]),
+        (
+            Method::GET,
+            "/documents/vpn-guide/files/matrix.txt",
+            Value::Null,
+            [401, 200, 200, 200, 200],
+        ),
+        (
+            Method::DELETE,
+            files,
+            Value::Null,
+            [401, 403, 403, 204, 204],
+        ),
+    ];
+    for (method, path, body, statuses) in rows {
+        for ((role, token), status) in roles.into_iter().zip(statuses) {
+            let mut body = body.clone();
+            if method == Method::POST && path == "/documents" {
+                body["title"] = json!(format!("Matrix document {role}"));
+            }
+            if method == Method::PUT && path == document {
+                let current: Document = json(server.get(path, Some(&editor)).await).await;
+                body["revision"] = json!(current.revision);
+            }
+            let response = match (&method, path) {
+                (&Method::POST, path) if path == files => {
+                    upload(&server, path, token, &[("matrix.txt", b"Guide")]).await
+                }
+                (&Method::DELETE, path) if path == files => {
+                    request(
+                        &server,
+                        Method::DELETE,
+                        &format!("{path}/{role}.txt"),
+                        token,
+                        &body,
+                    )
+                    .await
+                }
+                _ => request(&server, method.clone(), path, token, &body).await,
+            };
+            assert_eq!(response.status().as_u16(), status, "{role} {method} {path}");
+        }
     }
+}
+
+#[tokio::test]
+async fn bundled_password_flag_is_admin_only_and_clears_after_reset() {
+    let bundled = "Arkhive@Staff2026";
+    let server = common::start_with_accounts(
+        vec![
+            common::record(STAFF_USER, bundled, Role::Staff, false),
+            common::record(ADMIN_USER, ADMIN_PASSWORD, Role::Staff, true),
+        ],
+        "",
+    )
+    .await;
+    let staff = server.login_token(STAFF_USER, bundled).await;
+    let operator = server.login_token(ADMIN_USER, ADMIN_PASSWORD).await;
+    let info: SessionInfo = json(server.get("/auth/me", Some(&staff)).await).await;
+    assert!(!info.default_password);
+    assert_eq!(
+        request(
+            &server,
+            Method::PATCH,
+            "/users/staff",
+            Some(&operator),
+            &json!({"admin":true})
+        )
+        .await
+        .status(),
+        200
+    );
+    let info: SessionInfo = json(server.get("/auth/me", Some(&staff)).await).await;
+    assert!(info.default_password);
+    assert_eq!(
+        request(
+            &server,
+            Method::POST,
+            "/users/staff/password",
+            Some(&operator),
+            &json!({"password":"rotated-staff-password"})
+        )
+        .await
+        .status(),
+        204
+    );
+    let staff = server
+        .login_token(STAFF_USER, "rotated-staff-password")
+        .await;
+    let info: SessionInfo = json(server.get("/auth/me", Some(&staff)).await).await;
+    assert!(!info.default_password);
+}
+
+#[tokio::test]
+async fn environment_admin_manages_file_accounts() {
+    let accounts = format!("{ADMIN_USER}:{ADMIN_PASSWORD}:admin:Operator");
+    let server = common::start_with_accounts(vec![], &accounts).await;
+    let operator = server.login_token(ADMIN_USER, ADMIN_PASSWORD).await;
+    for (method, path, body, status) in [
+        (
+            Method::POST,
+            "/users",
+            json!({"username":"receiver","display_name":"Receiver","role":"guest","password":"receiver-password"}),
+            201,
+        ),
+        (
+            Method::PATCH,
+            "/users/receiver",
+            json!({"display_name":"Receiving Clerk"}),
+            200,
+        ),
+        (
+            Method::POST,
+            "/users/receiver/password",
+            json!({"password":"updated-receiver-password"}),
+            204,
+        ),
+        (
+            Method::PATCH,
+            "/users/operator",
+            json!({"display_name":"Changed"}),
+            403,
+        ),
+    ] {
+        assert_eq!(
+            request(&server, method, path, Some(&operator), &body)
+                .await
+                .status(),
+            status
+        );
+    }
+    let receiver = server
+        .login_token("receiver", "updated-receiver-password")
+        .await;
+    let info: SessionInfo = json(server.get("/auth/me", Some(&receiver)).await).await;
+    assert_eq!(info.display_name, "Receiving Clerk");
+    assert_eq!(
+        request(
+            &server,
+            Method::PATCH,
+            "/users/receiver",
+            Some(&operator),
+            &json!({"disabled":true})
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        server
+            .login("receiver", "updated-receiver-password")
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(server.get("/auth/me", Some(&receiver)).await.status(), 401);
+}
+
+#[tokio::test]
+async fn oversized_account_patches_leave_display_name_unchanged() {
+    let server = start_release(true).await;
+    let editor = server.login_token(EDITOR_USER, EDITOR_PASSWORD).await;
+    let operator = server.login_token(ADMIN_USER, ADMIN_PASSWORD).await;
+    let body = json!({"display_name":"x".repeat(17 * 1024)});
+    for (path, token) in [("/users/editor", &operator), ("/me", &editor)] {
+        assert_eq!(
+            request(&server, Method::PATCH, path, Some(token), &body)
+                .await
+                .status(),
+            413
+        );
+    }
+    let info: SessionInfo = json(server.get("/auth/me", Some(&editor)).await).await;
+    assert_eq!(info.display_name, EDITOR_USER);
+    let records = server::users::read_records(&server.dir.path().join("users.json")).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .find(|record| record.username == EDITOR_USER)
+            .unwrap()
+            .display_name,
+        EDITOR_USER
+    );
 }
 
 #[tokio::test]
@@ -560,4 +782,271 @@ async fn blank_department_filter_lists_everything() {
         json(server.get("/documents?department=", Some(&staff)).await).await;
     assert!(!all.is_empty());
     assert_eq!(all.len(), blank.len());
+}
+
+#[tokio::test]
+async fn review_dates_distinguish_missing_null_and_invalid() {
+    let server = start_release(true).await;
+    let staff = server.staff_token().await;
+    let mut body = draft("Review schedule", "First version");
+    body["review_due"] = json!("2028-02-29");
+    let response = request(&server, Method::POST, "/documents", Some(&staff), &body).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let document: Document = json(response).await;
+    assert_eq!(
+        serde_json::to_value(&document.meta).unwrap()["review_due"],
+        "2028-02-29"
+    );
+
+    let path = "/documents/review-schedule";
+    let update = edit(&document, "Updated version");
+    let response = request(&server, Method::PUT, path, Some(&staff), &update).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document: Document = json(response).await;
+    assert_eq!(
+        serde_json::to_value(&document.meta).unwrap()["review_due"],
+        "2028-02-29"
+    );
+
+    let mut update = edit(&document, "Clear review date");
+    for invalid in ["2028-2-29", "02028-02-29", "2027-02-29"] {
+        update["review_due"] = json!(invalid);
+        assert_eq!(
+            request(&server, Method::PUT, path, Some(&staff), &update)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    update["review_due"] = Value::Null;
+    let response = request(&server, Method::PUT, path, Some(&staff), &update).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document: Document = json(response).await;
+    assert!(
+        serde_json::to_value(&document.meta)
+            .unwrap()
+            .get("review_due")
+            .is_none()
+    );
+    let saved = fs::read_to_string(server.dir.path().join("documents/review-schedule.md")).unwrap();
+    assert!(!saved.contains("review_due"));
+}
+
+#[tokio::test]
+async fn attachment_upload_validates_types_parts_and_limits() {
+    let server = start_release(true).await;
+    let staff = server.staff_token().await;
+    let path = "/documents/password-policy/files";
+    let tests = [
+        (
+            "Checklist.TXT",
+            b"Operating instructions".as_slice(),
+            "checklist.txt",
+        ),
+        ("Records.CSV", b"key,value\r\n1,2", "records.csv"),
+        ("Diagram.PNG", b"\x89PNG\r\n\x1a\nbody", "diagram.png"),
+        ("Room.JPG", b"\xff\xd8\xffbody", "room.jpg"),
+        ("Shelf.JPEG", b"\xff\xd8\xffbody", "shelf.jpeg"),
+        ("Relação.PDF", b"%PDF-1.7\nbody", "relacao.pdf"),
+    ];
+    for (input, bytes, name) in tests {
+        let response = upload(&server, path, Some(&staff), &[(input, bytes)]).await;
+        assert_eq!(response.status(), 201, "{input}");
+        let wire: Value = json(response).await;
+        assert_eq!(wire, json!({"name":name,"size":bytes.len()}));
+    }
+    for (name, bytes) in [
+        ("mismatch.pdf", b"plain text".as_slice()),
+        ("office.docx", b"PK\x03\x04"),
+        ("disguised.txt", b"PK\x03\x04"),
+        ("unknown.bin", b"plain text"),
+        ("nul.txt", b"null\0"),
+        ("encoding.csv", b"\xff"),
+    ] {
+        let response = upload(&server, path, Some(&staff), &[(name, bytes)]).await;
+        assert_eq!(response.status(), 400, "{name}");
+        let error: ApiError = json(response).await;
+        assert_eq!(
+            serde_json::to_value(error.code).unwrap(),
+            "unsupported_attachment_type"
+        );
+    }
+    for parts in [
+        &[][..],
+        &[("first.txt", b"first".as_slice()), ("extra.txt", b"extra")][..],
+    ] {
+        assert_eq!(
+            upload(&server, path, Some(&staff), parts).await.status(),
+            400
+        );
+    }
+    let oversized = vec![b'x'; 10 * 1024 * 1024 + 1];
+    let response = upload(
+        &server,
+        path,
+        Some(&staff),
+        &[("oversized.txt", &oversized)],
+    )
+    .await;
+    assert_eq!(response.status(), 413);
+    let error: ApiError = json(response).await;
+    assert_eq!(
+        serde_json::to_value(error.code).unwrap(),
+        "payload_too_large"
+    );
+    let oversized_body = vec![b'x'; 11 * 1024 * 1024];
+    assert_eq!(
+        upload(
+            &server,
+            path,
+            Some(&staff),
+            &[("oversized-body.txt", &oversized_body)]
+        )
+        .await
+        .status(),
+        413
+    );
+    let list: Vec<Value> = json(server.get(path, Some(&staff)).await).await;
+    assert_eq!(list.len(), 6);
+    assert_eq!(
+        fs::read_dir(server.dir.path().join("documents/files/password-policy"))
+            .unwrap()
+            .count(),
+        6
+    );
+    let exact_limit = &oversized[..oversized.len() - 1];
+    assert_eq!(
+        upload(&server, path, Some(&staff), &[("exact.txt", exact_limit)])
+            .await
+            .status(),
+        201
+    );
+    for suffix in 2..=4 {
+        let response = upload(
+            &server,
+            path,
+            Some(&staff),
+            &[("CHECKLIST.txt", b"Another")],
+        )
+        .await;
+        assert_eq!(response.status(), 201);
+        assert_eq!(
+            json::<Value>(response).await["name"],
+            format!("checklist-{suffix}.txt")
+        );
+    }
+    let response = upload(&server, path, Some(&staff), &[("limit.txt", b"Extra")]).await;
+    assert_eq!(response.status(), 400);
+    let error: ApiError = json(response).await;
+    assert_eq!(
+        serde_json::to_value(error.code).unwrap(),
+        "attachment_limit_reached"
+    );
+    for path in [
+        "/documents/missing/files",
+        "/documents/bad%2Fid/files",
+        "/documents/%2E%2E/files",
+    ] {
+        assert_eq!(
+            upload(&server, path, Some(&staff), &[("file.txt", b"file")])
+                .await
+                .status(),
+            404
+        );
+    }
+}
+
+#[tokio::test]
+async fn attachment_read_requires_parent_access_and_an_exact_name() {
+    let server = start_release(true).await;
+    let staff = server.staff_token().await;
+    let guest = server.guest_token().await;
+    for id in ["password-policy", "salary-bands"] {
+        let path = format!("/documents/{id}/files");
+        assert_eq!(
+            upload(
+                &server,
+                &path,
+                Some(&staff),
+                &[("checklist.txt", b"Check labels")]
+            )
+            .await
+            .status(),
+            201
+        );
+    }
+
+    let file = "/documents/password-policy/files/checklist.txt";
+    let response = server.get(file, Some(&guest)).await;
+    assert_eq!(response.status(), 200);
+    let headers = response.headers();
+    assert_eq!(
+        headers["content-disposition"],
+        "attachment; filename=\"checklist.txt\""
+    );
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(headers["content-length"], "12");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(response.bytes().await.unwrap(), b"Check labels".as_slice());
+    assert_eq!(server.get(file, None).await.status(), 401);
+
+    let missing = server
+        .get("/documents/missing/files/checklist.txt", Some(&guest))
+        .await;
+    assert_eq!(missing.status(), 404);
+    let body = missing.bytes().await.unwrap();
+    for path in [
+        "/documents/salary-bands/files/checklist.txt",
+        "/documents/password-policy/files/absent.txt",
+        "/documents/password-policy/files/CHECKLIST.TXT",
+        "/documents/password-policy/files/%2E%2E%2Fchecklist.txt",
+        "/documents/password-policy/files/checklist.txt%3Astream",
+    ] {
+        let response = server.get(path, Some(&guest)).await;
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(response.bytes().await.unwrap(), body);
+    }
+    let missing_list = server.get("/documents/missing/files", Some(&guest)).await;
+    assert_eq!(missing_list.status(), 404);
+    let hidden_list = server
+        .get("/documents/salary-bands/files", Some(&guest))
+        .await;
+    assert_eq!(hidden_list.status(), 404);
+    assert_eq!(
+        hidden_list.bytes().await.unwrap(),
+        missing_list.bytes().await.unwrap()
+    );
+
+    assert_eq!(
+        request(&server, Method::DELETE, file, Some(&staff), &Value::Null)
+            .await
+            .status(),
+        204
+    );
+    let list: Vec<Value> = json(
+        server
+            .get("/documents/password-policy/files", Some(&guest))
+            .await,
+    )
+    .await;
+    assert!(list.is_empty());
+    assert_eq!(
+        request(&server, Method::DELETE, file, Some(&staff), &Value::Null)
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        request(
+            &server,
+            Method::DELETE,
+            "/documents/missing/files/checklist.txt",
+            Some(&staff),
+            &Value::Null
+        )
+        .await
+        .status(),
+        404
+    );
 }

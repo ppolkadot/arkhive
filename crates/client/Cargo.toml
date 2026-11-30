@@ -15,15 +15,19 @@ eframe = { version = "0.37.0", default-features = false, features = ["accesskit"
 egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 hex.workspace = true
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 ring.workspace = true
 reqwest.workspace = true
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shared.workspace = true
 sys-locale = "0.3.2"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+webbrowser = "1.2.7"
 x509-parser = "0.18.1"
 zeroize.workspace = true
 
@@ -33,4 +37,3 @@ winresource = { version = "0.1.34", default-features = false }
 [dev-dependencies]
 certgen.workspace = true
 server = { path = "../server" }
-tempfile.workspace = true

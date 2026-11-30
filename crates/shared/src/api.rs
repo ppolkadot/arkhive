@@ -11,6 +11,11 @@ pub const DOCUMENTS: &str = "/documents";
 pub const DEPARTMENTS: &str = "/departments";
 pub const RELOAD: &str = "/admin/reload";
 pub const SEARCH: &str = "/search";
+pub const FILES: &str = "files";
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_ATTACHMENT_REQUEST_BYTES: usize = 11 * 1024 * 1024;
+pub const MAX_ATTACHMENTS: usize = 10;
+pub const ATTACHMENT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "pdf", "txt", "csv"];
 
 pub const MAX_DOCUMENT_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_DOCUMENT_TITLE: usize = 160;

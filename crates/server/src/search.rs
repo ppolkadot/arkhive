@@ -286,6 +286,7 @@ mod tests {
                 tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
                 access,
                 updated: NaiveDate::from_ymd_opt(updated.0, updated.1, updated.2).unwrap(),
+                review_due: None,
             },
             body: body.to_owned(),
         }
