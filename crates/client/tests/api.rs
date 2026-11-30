@@ -206,3 +206,19 @@ async fn refused_connection_maps_to_its_own_error() {
     assert_eq!(error, NetError::ConnectionRefused);
     assert_eq!(error.key(), Key::ConnectionRefused);
 }
+
+#[tokio::test]
+async fn forbidden_request_leaves_the_session_usable() {
+    let fixture = Fixture::start().await;
+    let api = fixture.api();
+    let session = api.guest().await.unwrap();
+    assert_eq!(
+        api.reload(&session.token).await,
+        Err(NetError::Api(ErrorCode::Forbidden))
+    );
+    assert_eq!(api.documents(&session.token).await.unwrap().len(), 1);
+    assert_eq!(
+        api.documents("invalid-token").await.unwrap_err(),
+        NetError::Api(ErrorCode::Unauthorized)
+    );
+}
