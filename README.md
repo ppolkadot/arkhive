@@ -1,27 +1,27 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="64" height="64" alt="Ícone do Arkhive">
 
 # Arkhive
 
-Arkhive is a local-first internal knowledge platform written in Rust. Its desktop client searches and reads Markdown documents from a server your team controls.
+O Arkhive é uma plataforma de conhecimento interno escrita em Rust, projetada para uso local. O aplicativo de desktop permite buscar e ler documentos em Markdown armazenados em um servidor controlado pela sua equipe.
 
 ## Como executar
 
-O Arkhive tem duas partes. O servidor guarda os documentos e o aplicativo faz as buscas. Abra sempre o servidor primeiro e deixe a janela dele aberta enquanto usa o aplicativo.
+Inicie o servidor antes de abrir o aplicativo e deixe a janela do servidor aberta enquanto usa o Arkhive.
 
-### Opção 1: instalador para Windows
+### Opção 1. Instalador para Windows
 
-1. Abra a página [Releases](https://github.com/ppolkadot/arkhive/releases/latest) e baixe o arquivo `arkhive-setup` da versão mais recente.
-2. Execute o instalador. O arquivo não tem assinatura digital e o Windows pode exibir um aviso.
-3. Escolha Instalação completa e conclua a instalação. Não é preciso ser administrador.
-4. No menu Iniciar, abra Arkhive Server. Uma janela preta vai aparecer. Não feche essa janela.
+1. Abra a página de [versões do Arkhive](https://github.com/ppolkadot/arkhive/releases/latest) e baixe o arquivo `arkhive-setup` da versão mais recente.
+2. Execute o instalador. Como o arquivo não tem assinatura digital, o Windows SmartScreen pode exibir um aviso.
+3. Escolha Instalação completa e conclua a instalação. Você pode instalar sem permissões de administrador.
+4. No menu Iniciar, abra Arkhive Server. Mantenha aberta a janela que aparecer.
 5. No menu Iniciar, abra Arkhive.
 6. Entre com uma das contas abaixo.
 
-### Opção 2: pelo código fonte
+### Opção 2. Código-fonte
 
-Instale o Rust 1.99 ou mais recente com as ferramentas de build do Visual Studio (C++ e Windows SDK). Depois abra o PowerShell na pasta do projeto.
+Instale o Rust 1.99 ou mais recente com Cargo e um vinculador nativo. No Windows, use a cadeia de ferramentas MSVC, as ferramentas de compilação C++ do Visual Studio e o Windows SDK. Abra o PowerShell na pasta do projeto.
 
-1. Prepare a configuração e os certificados. Isso só precisa ser feito uma vez.
+1. Copie a configuração e gere os certificados e a chave secreta usada para assinar os tokens. Faça isso uma vez.
 
 ```powershell
 Copy-Item config.example.json config.json
@@ -49,146 +49,107 @@ A primeira compilação pode levar alguns minutos.
 | `staff` | `Arkhive@Staff2026` | Todos os documentos |
 | `visitor` | `Arkhive@Visitor2026` | Apenas documentos públicos |
 
-O botão Continuar como visitante abre uma sessão sem senha com acesso aos documentos públicos. Para bloquear novas sessões sem senha e invalidar as sessões desse tipo em andamento, defina `server.allow_guest` como `false` e reinicie o servidor. Para apenas ocultar o botão no aplicativo, use `client.allow_guest_button`.
+O botão Continuar como visitante abre uma sessão sem senha com acesso aos documentos públicos. Para bloquear novas sessões desse tipo e invalidar as que já estiverem em andamento, defina `server.allow_guest` como `false` e reinicie o servidor. Para ocultar o botão no aplicativo, defina `client.allow_guest_button` como `false`.
 
-Abra o menu de idioma na barra inferior para escolher Português, Inglês ou Reduzir movimento. A opção Reduzir movimento é salva neste computador.
+Troque as senhas fornecidas antes de usar o sistema com documentos privados. O servidor emite um aviso na inicialização se uma dessas senhas ainda estiver em uso. Administradores também veem um aviso no aplicativo e podem dispensá-lo. Reinicie o servidor depois da troca para atualizar o aviso.
 
 ### Como usar
 
-Digite um termo na barra de busca, como `caixa` ou `ferias`. A busca aceita palavras sem acento e pequenos erros de digitação. Use as setas para escolher um resultado e Enter para abrir. Ctrl+K volta para a busca. O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor está protegida.
+Digite um termo como `caixa` ou `ferias`. A busca consulta títulos, marcadores, departamentos e o texto dos documentos. Ela ignora acentos e tolera pequenos erros de digitação. Por exemplo, `ferias` também encontra `férias`. O aplicativo exibe cada documento no idioma em que foi escrito.
 
 Para ver a diferença entre as contas, busque `salarios`. A conta `staff` encontra o documento interno de faixas salariais. A conta `visitor` só encontra documentos públicos.
 
-Use Todos ou um departamento para filtrar os resultados. Clique na estrela ao lado de um resultado ou no documento aberto para fixá-lo. Os documentos fixados aparecem primeiro na lista de recentes para a mesma conta e o mesmo servidor.
+Use Todos ou escolha um departamento para filtrar os resultados. Clique na estrela ao lado de um resultado ou no documento aberto para fixá-lo. Os documentos fixados aparecem primeiro na lista de recentes da mesma conta e do mesmo servidor.
 
-A equipe pode clicar em Novo documento ou em Editar documento. Informe título, departamento, marcadores, acesso e texto em Markdown. Alterne entre Escrever e Visualizar e clique em Salvar. Se outra pessoa salvar antes de você, recarregue o documento para abrir a versão atual. Copie as alterações que quiser reaproveitar antes de descartar o rascunho. Depois de alterar arquivos diretamente na pasta, clique em Recarregar. Se um arquivo for inválido, o servidor mantém o índice anterior.
+A equipe pode clicar em Novo documento ou Editar documento. Preencha título, departamento, marcadores, acesso e texto em Markdown. Alterne entre Escrever e Visualizar para conferir o conteúdo e clique em Salvar. Se outra pessoa salvar primeiro, copie as alterações que quiser reaproveitar antes de descartar o rascunho e recarregar a versão atual. Depois de alterar arquivos diretamente na pasta, clique em Recarregar. Se um arquivo for inválido, o servidor mantém o índice anterior.
 
-### Administração e perfil
+Abra o menu Idioma e exibição na barra inferior para escolher Português ou Inglês ou ativar Reduzir movimento. O aplicativo salva a preferência de movimento neste computador. Para escolher o idioma inicial, defina `client.locale` como `"pt-BR"` ou `"en-US"`.
 
-Para criar o primeiro administrador, configure `ARKHIVE_USERS` no `.env` do servidor. Use o formato `username:password:admin:Nome de exibição` entre aspas simples, com um usuário e uma senha privados. Reinicie o servidor e entre com essa conta. O papel `admin` inclui o acesso da equipe. As contas `staff` e `visitor` incluídas não têm permissão administrativa.
+O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor está protegida.
 
-Abra Admin na barra inferior para criar contas, alterar nome, papel e permissões, desativar ou reativar contas e redefinir senhas. As contas do `.env` são gerenciadas nesse arquivo. Contas gerenciadas pelo aplicativo podem clicar no próprio nome para atualizar o perfil ou trocar a senha. A troca ou redefinição de senha e a desativação encerram as sessões anteriores.
+### Atalhos de teclado
+
+| Tecla | Ação |
+| --- | --- |
+| Ctrl+K | Move o foco para a busca |
+| Seta para cima ou para baixo | Move a seleção nos resultados |
+| Enter | Abre o documento selecionado ou envia o formulário de entrada |
+| Esc | Limpa a consulta. Se ela estiver vazia, limpa a seleção |
 
 ### Problemas comuns
 
-1. Desconectado na barra inferior: o servidor não está aberto. Abra Arkhive Server ou rode o passo 2 da opção 2 e tente de novo.
-2. A janela do servidor fecha logo ao abrir: rode o certgen novamente (passo 1 da opção 2) ou reinstale com Instalação completa.
-3. Nome de usuário ou senha incorretos: confira as maiúsculas da senha. Depois de muitas tentativas seguidas, espere um minuto.
+1. Se a barra inferior mostrar Desconectado, verifique se o servidor está aberto. Abra Arkhive Server ou siga o passo 2 da opção 2 e tente novamente.
+2. Se a janela do servidor fechar logo ao abrir, execute o certgen novamente conforme o passo 1 da opção 2 ou reinstale com Instalação completa.
+3. Se o aplicativo indicar que o nome de usuário ou a senha está incorreto, confira as letras maiúsculas da senha. Depois de muitas tentativas seguidas, espere um minuto.
 
-Troque as senhas fornecidas antes de usar o sistema com documentos privados. O servidor exibe um aviso na inicialização se uma dessas senhas ainda estiver em uso. O aplicativo também mostra o aviso a administradores. Reinicie o servidor depois de trocar as senhas fornecidas para atualizar o aviso.
-
-## Screenshots
+## Capturas de tela
 
 ![Arkhive em português com resultados de busca e um documento aberto](assets/screenshot-pt.png)
 
-![Arkhive in English with search results and a document open](assets/screenshot.png)
+![Arkhive em inglês com resultados de busca e um documento aberto](assets/screenshot.png)
 
-## Features
-
-Search titles, tags, departments and document text with accent folding and typo tolerance. Choose All or one department. Select the star in a result or an open document to pin it. Pins appear first in recent documents for the same account and server.
-
-Staff can create and edit documents. Choose New document or Edit document, then enter the title, department, tags, access and Markdown body. Switch between Write and Preview before saving. If the file changed while you were editing, copy any changes you want to keep, then reload the latest revision. Use Reload after changing files on disk. If a file is invalid, the server keeps the previous index.
-
-Use the language menu in the status bar to switch between English and Brazilian Portuguese or enable Reduce motion. The app saves the motion setting on this computer.
-
-## Architecture
+## Arquitetura
 
 ```mermaid
 flowchart LR
-    UI["Desktop client · egui"] <--> Net["Network thread"]
-    Net <-->|TLS 1.3| Server["Axum server"]
-    Server --> Auth["Authentication"]
-    Auth --> Filter["RBAC filter"]
-    Filter --> Index["In-memory document index"]
-    Folder["Markdown documents folder"] <-->|Load, save and reload| Index
+    UI["Aplicativo de desktop (egui)"] <--> Net["Thread de rede"]
+    Net <-->|TLS 1.3| Server["Servidor Axum"]
+    Server --> Auth["Autenticação"]
+    Auth --> Filter["Filtro de acesso por papel (RBAC)"]
+    Filter --> Index["Índice de documentos em memória"]
+    Folder["Pasta de documentos em Markdown"] <-->|Carregar, salvar e recarregar| Index
 ```
 
-The server loads documents from `data/documents` at startup. Changes made in the app update the index when saved. The client sends API requests on a separate network thread.
+O servidor carrega os documentos de `data/documents` na inicialização. Ao salvar um documento no aplicativo, o servidor atualiza o índice. O aplicativo envia as requisições à API em uma thread de rede separada.
 
-## Requirements
+## Documentos privados e contas
 
-The installer supports x64 Windows. Building from source requires Rust 1.99, Cargo and a native linker. Use the MSVC toolchain and Windows SDK on Windows. Building the installer also requires PowerShell and Inno Setup 6.3 or later with the Brazilian Portuguese language file.
+Crie `private-data/` e aponte `server.documents_dir` para essa pasta. Para adicionar contas, configure `ARKHIVE_USERS` em `.env` com entradas no formato `username:password:role:Display Name` entre aspas simples. Para remover as contas fornecidas, aponte `server.users_path` para `users.local.json` com o conteúdo `[]`. O Git ignora `private-data/`, `users.local.json` e `.env`.
 
-## Quick start
+O servidor resolve os caminhos relativos a partir da pasta do arquivo de configuração. Ele procura `.env` primeiro nessa pasta e recorre ao diretório de trabalho se o arquivo estiver ausente. Mantenha `.env` e as chaves privadas no servidor.
 
-In PowerShell, open the project folder. Copy the configuration, generate the certificates and token secret, then start the server.
+## Administração e perfil
 
-```powershell
-Copy-Item config.example.json config.json
-cargo run -p certgen -- --out certs --env-file .env
-cargo run -p server -- --config config.json
-```
+Para criar o primeiro administrador, configure `ARKHIVE_USERS` no `.env` do servidor. Use o formato `username:password:admin:Nome de exibição` entre aspas simples, com um nome de usuário e uma senha privados. Reinicie o servidor e entre com essa conta. O papel `admin` concede acesso aos documentos da equipe e ao gerenciamento de contas. As contas `staff` e `visitor` fornecidas não têm permissão administrativa.
 
-Open a second PowerShell window in the same folder and start the client.
+Abra Admin na barra inferior para criar contas, alterar nomes de exibição, papéis e permissões administrativas, desativar ou reativar contas e redefinir senhas. Gerencie as contas definidas em `.env` no próprio arquivo. Se sua conta é gerenciada pelo aplicativo, clique no seu nome na barra inferior para alterar seu nome de exibição ou sua senha. Trocar ou redefinir a senha, ou desativar a conta, encerra as sessões anteriores.
 
-```powershell
-cargo run -p client -- --config config.json
-```
+## Como usar o aplicativo em outro computador
 
-| Username | Password | Access |
-| --- | --- | --- |
-| `staff` | `Arkhive@Staff2026` | All documents |
-| `visitor` | `Arkhive@Visitor2026` | Public documents |
-
-Select Continue as guest to open a public session without a password. Set `server.allow_guest` to `false` and restart the server to block new and existing sessions of this type. Set `client.allow_guest_button` to `false` to hide the button in the app. Set `client.locale` to `"pt-BR"` or `"en-US"` to choose the starting language.
-
-## Private documents and accounts
-
-Create `private-data/` and set `server.documents_dir` to that directory. Add accounts to `ARKHIVE_USERS` in `.env` as `username:password:role:Display Name`, wrapped in single quotes. To drop the bundled logins, set `server.users_path` to `users.local.json` containing `[]`. Git ignores both paths and `.env`.
-
-Replace the bundled passwords before real use. The server resolves relative paths against the config file's directory. It looks for `.env` beside the config file first and uses the working directory if that file is missing. Keep `.env` and private keys on the server.
-
-## Administration and profile
-
-Provision the first administrator in the server's `.env`. Set `ARKHIVE_USERS` to an entry in the form `username:password:admin:Display Name` wrapped in single quotes. Choose a private username and password, restart the server and sign in with that account. The `admin` role grants staff access and account management. The bundled `staff` and `visitor` logins have no admin permissions.
-
-Open Admin in the status bar to create accounts, update display names and roles, change admin permissions, disable or enable accounts, and reset passwords. Accounts provisioned through `.env` are managed there. Sign in with an app-managed account and click your name in the status bar to change your display name or password. A password change, password reset or account disable revokes previous sessions.
-
-The server warns at startup when a bundled password is still in use. Admins also see a dismissible warning in the app. Restart the server after rotating bundled passwords to refresh the warning.
-
-## Use the client on another machine
-
-1. Set `server.host` in the server configuration to its LAN IP. Allow incoming TCP connections on the configured port from your LAN.
-2. Run certgen with `--host` set to the address your clients use. Replace the IP below with the server's LAN IP.
+1. Na configuração do servidor, defina `server.host` como o IP do servidor na rede local. Permita conexões TCP de entrada da rede local na porta configurada.
+2. Execute o certgen com `--host` definido como o endereço que os clientes usam. Substitua o IP abaixo pelo IP do servidor na rede local.
 
 ```powershell
 cargo run -p certgen -- --out certs --env-file .env --host 192.168.1.20
 ```
 
-3. Restart the server. Copy the public certificate `certs/ca.pem` to the client over a trusted channel and point `client.ca_path` to it. Relative paths are resolved from the client configuration.
-4. Set `client.server_url` to the server's HTTPS address and port. Use the address supplied to certgen with `--host`.
-5. Sign in and check for the TLS 1.3 verified badge.
+3. Reinicie o servidor. Copie o certificado público `certs/ca.pem` para o computador cliente por um canal confiável e aponte `client.ca_path` para esse arquivo. Os caminhos relativos partem da pasta do arquivo de configuração do cliente.
+4. Defina `client.server_url` como o endereço HTTPS do servidor com a porta configurada. Use o mesmo endereço informado ao certgen com `--host`.
+5. Entre no aplicativo e confira se aparece o selo TLS 1.3 verificado.
 
-## Security
+## Segurança
 
-The client verifies the server certificate using the configured local CA and connects over TLS 1.3. Session tokens are signed and expire. The server filters documents by role before listing or searching them. Requests for restricted and missing documents return the same HTTP 404 response. The server verifies passwords with Argon2id and rate limits sign-in and guest session requests by client IP. Password changes have a separate rate limit for each account. The server logs document views and account changes.
+O aplicativo verifica o certificado do servidor usando a autoridade certificadora local (CA) configurada e se conecta por TLS 1.3. Os tokens de sessão têm assinatura e prazo de validade. O servidor filtra os documentos pelo papel da conta antes de listá-los ou realizar buscas. Documentos restritos e inexistentes retornam a mesma resposta HTTP 404.
 
-## Keyboard shortcuts
+O servidor verifica as senhas com Argon2id e limita, por IP do cliente, as tentativas de entrada e os pedidos de sessão como visitante. A troca de senha tem um limite separado por conta. O servidor registra as visualizações de documentos e as alterações em contas.
 
-| Key | Action |
-| --- | --- |
-| Ctrl+K | Focus search |
-| Up or Down | Move the selection in the results |
-| Enter | Open the selected document or submit the sign-in form |
-| Escape | Clear the query or, if it is already empty, clear the selection |
+## Instalador
 
-Documents appear in the language in which they were written. Searching for `ferias` also finds `férias`.
+O instalador é compatível com Windows x64. A instalação padrão inclui aplicativo, servidor e documentos. Se já houver um servidor disponível, escolha Apenas o cliente. Quando instala o servidor, o instalador gera o certificado e a chave secreta usada para assinar os tokens.
 
-## Installer
+O instalador preserva `config.json`, `.env`, os documentos e as contas existentes. Documentos antigos podem permanecer na pasta. Para começar com um conjunto limpo, aponte `server.documents_dir` para uma pasta nova. Se estiver atualizando da versão 1.0.0, defina `server.host` como `127.0.0.1` para uso no próprio computador. Para acesso pela rede local, execute o certgen novamente com o mesmo `--host`.
 
-The default installation includes the client, server and documents. Choose Client only if a server is already available. For local use, open Arkhive Server from the Start menu, then open Arkhive. Setup generates the server certificate and secret.
+### Como compilar o instalador
 
-Setup keeps `config.json`, `.env`, and existing documents and accounts. Older documents may remain. Set `server.documents_dir` to a fresh folder for a clean set. After upgrading from 1.0.0, set `server.host` to `127.0.0.1` for local use. For LAN access, rerun certgen with the same `--host`.
-
-Build the installer in PowerShell.
+Além dos requisitos para compilar pelo código-fonte, você precisa de PowerShell e Inno Setup 6.3 ou mais recente com o arquivo de idioma Português do Brasil. Execute no PowerShell.
 
 ```powershell
 .\installer\build.ps1
 ```
 
-The build writes `arkhive-setup-1.2.0.exe` to `installer/Output`. The executable is unsigned, so Windows SmartScreen may warn.
+A compilação gera `arkhive-setup-1.2.0.exe` em `installer/Output`.
 
-## Running tests
+## Como executar os testes
 
 ```powershell
 cargo fmt --all --check
@@ -196,6 +157,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## License
+## Licença
 
-Arkhive is available under the [MIT License](LICENSE).
+O Arkhive está disponível sob a [licença MIT](LICENSE).
