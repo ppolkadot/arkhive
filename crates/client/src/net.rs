@@ -1,5 +1,6 @@
 use std::error::Error;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -9,15 +10,17 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::de::DeserializeOwned;
 use shared::api;
 use shared::{
-    ApiError, ChangePassword, CreateUser, Document, DocumentDraft, DocumentListItem, DocumentMeta,
-    DocumentUpdate, ErrorCode, HealthResponse, LoginResponse, ResetPassword, SearchResponse,
-    SessionInfo, UpdateProfile, UpdateUser, UserSummary,
+    ApiError, AttachmentInfo, ChangePassword, CreateUser, Document, DocumentDraft,
+    DocumentListItem, DocumentMeta, DocumentUpdate, ErrorCode, HealthResponse, LoginResponse,
+    ResetPassword, SearchResponse, SessionInfo, UpdateProfile, UpdateUser, UserSummary,
 };
 use tokio::sync::mpsc as commands;
 use tokio::task::{AbortHandle, JoinSet};
 use zeroize::Zeroizing;
 
 use crate::i18n::Key;
+
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
@@ -32,6 +35,7 @@ pub enum NetError {
     Timeout,
     InvalidResponse,
     DocumentSize,
+    AttachmentIo,
     WorkerUnavailable,
 }
 
@@ -62,6 +66,7 @@ impl NetError {
             Self::Timeout => Key::Timeout,
             Self::InvalidResponse => Key::InvalidResponse,
             Self::DocumentSize => Key::DocumentSize,
+            Self::AttachmentIo => Key::AttachmentIo,
             Self::WorkerUnavailable => Key::WorkerUnavailable,
         }
     }
@@ -69,7 +74,7 @@ impl NetError {
     pub fn is_transport_failure(self) -> bool {
         !matches!(
             self,
-            Self::Api(_) | Self::InvalidResponse | Self::DocumentSize
+            Self::Api(_) | Self::InvalidResponse | Self::DocumentSize | Self::AttachmentIo
         )
     }
 
@@ -282,6 +287,108 @@ impl Api {
         read(self.client.get(self.document_url(id)?).bearer_auth(token)).await
     }
 
+    fn attachment_url(&self, id: &str, file: Option<&str>) -> Result<Url, NetError> {
+        let mut url = self.document_url(id)?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| NetError::InvalidUrl)?;
+            segments.push(api::FILES);
+            if let Some(file) = file {
+                segments.push(file);
+            }
+        }
+        Ok(url)
+    }
+
+    pub async fn attachments(
+        &self,
+        token: &str,
+        id: &str,
+    ) -> Result<Vec<AttachmentInfo>, NetError> {
+        read(
+            self.client
+                .get(self.attachment_url(id, None)?)
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    pub async fn upload(
+        &self,
+        token: &str,
+        id: &str,
+        path: &Path,
+    ) -> Result<AttachmentInfo, NetError> {
+        let path = path.to_owned();
+        let (name, bytes) = tokio::task::spawn_blocking(move || upload_file(&path))
+            .await
+            .map_err(|_| NetError::AttachmentIo)??;
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes).file_name(name),
+        );
+        read(
+            self.client
+                .post(self.attachment_url(id, None)?)
+                .timeout(TRANSFER_TIMEOUT)
+                .bearer_auth(token)
+                .multipart(form),
+        )
+        .await
+    }
+
+    pub async fn download(
+        &self,
+        token: &str,
+        id: &str,
+        name: &str,
+        path: &Path,
+    ) -> Result<(), NetError> {
+        let mut response = self
+            .client
+            .get(self.attachment_url(id, Some(name))?)
+            .timeout(TRANSFER_TIMEOUT)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(response_error(response).await);
+        }
+        let size = response.content_length().ok_or(NetError::InvalidResponse)?;
+        if size > api::MAX_ATTACHMENT_BYTES as u64 {
+            return Err(NetError::Api(ErrorCode::PayloadTooLarge));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            if chunk.len() > size as usize - bytes.len() {
+                return Err(NetError::InvalidResponse);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != size as usize {
+            return Err(NetError::InvalidResponse);
+        }
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || save_attachment(&path, &bytes))
+            .await
+            .map_err(|_| NetError::AttachmentIo)?
+            .map_err(|_| NetError::AttachmentIo)
+    }
+
+    pub async fn delete_attachment(
+        &self,
+        token: &str,
+        id: &str,
+        name: &str,
+    ) -> Result<(), NetError> {
+        read(
+            self.client
+                .delete(self.attachment_url(id, Some(name))?)
+                .bearer_auth(token),
+        )
+        .await
+    }
+
     async fn save_document(&self, token: &str, save: DocumentSave) -> Result<Document, NetError> {
         let (request, json) = match save {
             DocumentSave::Create(draft) => (
@@ -325,6 +432,50 @@ impl Api {
     }
 }
 
+fn upload_file(path: &Path) -> Result<(String, Vec<u8>), NetError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(NetError::Api(ErrorCode::UnsupportedAttachmentType))?;
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if !extension.is_some_and(|extension| {
+        api::ATTACHMENT_EXTENSIONS
+            .iter()
+            .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+    }) {
+        return Err(NetError::Api(ErrorCode::UnsupportedAttachmentType));
+    }
+    let metadata = fs::metadata(path).map_err(|_| NetError::AttachmentIo)?;
+    if !metadata.is_file() {
+        return Err(NetError::AttachmentIo);
+    }
+    if metadata.len() > api::MAX_ATTACHMENT_BYTES as u64 {
+        return Err(NetError::Api(ErrorCode::PayloadTooLarge));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| NetError::AttachmentIo)?
+        .take(api::MAX_ATTACHMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| NetError::AttachmentIo)?;
+    if bytes.len() > api::MAX_ATTACHMENT_BYTES {
+        return Err(NetError::Api(ErrorCode::PayloadTooLarge));
+    }
+    Ok((name.to_owned(), bytes))
+}
+
+fn save_attachment(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 fn department_query(request: RequestBuilder, department: Option<&str>) -> RequestBuilder {
     match department {
         Some(department) => request.query(&[("department", department)]),
@@ -347,6 +498,11 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
             }
         });
     }
+    Err(response_error(response).await)
+}
+
+async fn response_error(response: reqwest::Response) -> NetError {
+    let status = response.status();
     let error = response.json::<ApiError>().await;
     let code = match status {
         StatusCode::UNAUTHORIZED => match error {
@@ -360,15 +516,15 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
         StatusCode::CONFLICT => ErrorCode::Conflict,
         StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::PayloadTooLarge,
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(NetError::Timeout),
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return NetError::Timeout,
         _ => match error {
             Ok(error) => error.code,
-            Err(error) if error.is_timeout() => return Err(NetError::Timeout),
+            Err(error) if error.is_timeout() => return NetError::Timeout,
             Err(_) if status.is_server_error() => ErrorCode::Internal,
-            Err(_) => return Err(NetError::InvalidResponse),
+            Err(_) => return NetError::InvalidResponse,
         },
     };
-    Err(NetError::Api(code))
+    NetError::Api(code)
 }
 
 fn request_error(error: reqwest::Error) -> NetError {
@@ -424,7 +580,31 @@ pub(crate) enum Command {
         seq: u64,
         id: String,
     },
+    Attachments {
+        id: String,
+        seq: u64,
+    },
+    UploadAttachment {
+        id: String,
+        path: PathBuf,
+    },
+    DownloadAttachment {
+        id: String,
+        name: String,
+        path: PathBuf,
+    },
+    DeleteAttachment {
+        id: String,
+        name: String,
+    },
     Health,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AttachmentAction {
+    Upload,
+    Download,
+    Delete,
 }
 
 pub(crate) enum DocumentSave {
@@ -464,6 +644,8 @@ pub(crate) enum Event {
     Accounts(Result<AccountsReply, NetError>),
     Document(u64, Result<Document, NetError>),
     SavedDocument(Result<Document, NetError>),
+    Attachments(String, u64, Result<Vec<AttachmentInfo>, NetError>),
+    AttachmentTransfer(String, AttachmentAction, Result<(), NetError>),
     Health(Result<(), NetError>),
     GuestAvailability(String, Option<bool>),
     SessionExpired,
@@ -478,7 +660,9 @@ impl Event {
             | Self::Reload(Err(error))
             | Self::Accounts(Err(error))
             | Self::SavedDocument(Err(error))
-            | Self::Document(_, Err(error)) => error.ends_session(),
+            | Self::Document(_, Err(error))
+            | Self::Attachments(_, _, Err(error))
+            | Self::AttachmentTransfer(_, _, Err(error)) => error.ends_session(),
             _ => false,
         }
     }
@@ -508,6 +692,10 @@ struct PendingRequests {
     document: Option<AbortHandle>,
     save: Option<AbortHandle>,
     health: Option<AbortHandle>,
+    attachments: Option<AbortHandle>,
+    upload: Option<AbortHandle>,
+    download: Option<AbortHandle>,
+    delete_attachment: Option<AbortHandle>,
 }
 
 pub(crate) struct Worker {
@@ -676,6 +864,10 @@ fn start_request(
         Command::OpenDocument { .. } => &mut pending.document,
         Command::SaveDocument(_) => &mut pending.save,
         Command::Health => &mut pending.health,
+        Command::Attachments { .. } => &mut pending.attachments,
+        Command::UploadAttachment { .. } => &mut pending.upload,
+        Command::DownloadAttachment { .. } => &mut pending.download,
+        Command::DeleteAttachment { .. } => &mut pending.delete_attachment,
         _ => return,
     };
     if let Some(task) = pending.take() {
@@ -722,6 +914,22 @@ fn start_request(
             Command::SaveDocument(save) => {
                 Event::SavedDocument(api.save_document(token, save).await)
             }
+            Command::Attachments { id, seq } => {
+                let result = api.attachments(token, &id).await;
+                Event::Attachments(id, seq, result)
+            }
+            Command::UploadAttachment { id, path } => {
+                let result = api.upload(token, &id, &path).await.map(|_| ());
+                Event::AttachmentTransfer(id, AttachmentAction::Upload, result)
+            }
+            Command::DownloadAttachment { id, name, path } => {
+                let result = api.download(token, &id, &name, &path).await;
+                Event::AttachmentTransfer(id, AttachmentAction::Download, result)
+            }
+            Command::DeleteAttachment { id, name } => {
+                let result = api.delete_attachment(token, &id, &name).await;
+                Event::AttachmentTransfer(id, AttachmentAction::Delete, result)
+            }
             Command::Health => Event::Health(api.health().await.map(|_| ())),
             _ => return TaskResult::Request(Event::WorkerUnavailable),
         };
@@ -739,6 +947,19 @@ mod tests {
     use crate::i18n::Key;
     use crate::net::NetError;
     use shared::ErrorCode;
+
+    #[test]
+    fn upload_prechecks_size_before_reading_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(shared::api::MAX_ATTACHMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            super::upload_file(&path),
+            Err(NetError::Api(ErrorCode::PayloadTooLarge)),
+        );
+    }
 
     #[test]
     fn attachment_errors_have_distinct_keys() {

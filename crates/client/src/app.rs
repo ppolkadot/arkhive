@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Context, Frame, Key as EguiKey, Modifiers, Ui};
 use egui_commonmark::CommonMarkCache;
 use serde::{Deserialize, Serialize};
-use shared::Document;
+use shared::{AttachmentInfo, Document, Role};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{ClientConfig, ConfigError};
+use crate::dialog;
 use crate::i18n::{Key, Lang, t};
 use crate::net::{
-    AccountsCommand, AccountsReply, Command, Event, NetError, ResultRow, User, Worker,
+    AccountsCommand, AccountsReply, AttachmentAction, Command, Event, NetError, ResultRow, User,
+    Worker,
 };
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
 use crate::theme;
@@ -89,6 +91,10 @@ struct Archive {
     document_id: Option<String>,
     document_seq: Sequence,
     markdown_cache: CommonMarkCache,
+    attachments: Load<Vec<AttachmentInfo>>,
+    attachments_seq: Sequence,
+    attachment_transfer: Option<String>,
+    confirm_delete: Option<String>,
 }
 
 impl Default for Archive {
@@ -109,7 +115,17 @@ impl Default for Archive {
             document_id: None,
             document_seq: Sequence::default(),
             markdown_cache: CommonMarkCache::default(),
+            attachments: Load::Empty,
+            attachments_seq: Sequence::default(),
+            attachment_transfer: None,
+            confirm_delete: None,
         }
+    }
+}
+
+impl Archive {
+    fn showing_document(&self, id: &str) -> bool {
+        matches!(&self.document, Load::Ready(document) if document.meta.id == id)
     }
 }
 
@@ -133,6 +149,7 @@ pub struct App {
     user: Option<User>,
     account: Option<accounts::Dialog>,
     editor: Option<editor::Dialog>,
+    attachment_dialog: dialog::Dialog,
     password_warning_dismissed: bool,
     connection: Connection,
     verified: bool,
@@ -227,6 +244,7 @@ impl App {
             user: None,
             account: None,
             editor: None,
+            attachment_dialog: dialog::Dialog::default(),
             password_warning_dismissed: false,
             connection: Connection::Offline,
             verified: false,
@@ -236,6 +254,12 @@ impl App {
     }
 
     fn send(&mut self, command: Command) -> bool {
+        if matches!(command, Command::Accounts(AccountsCommand::Change(_))) {
+            self.archive.attachment_transfer = None;
+            self.archive.attachments = Load::Empty;
+            self.archive.attachments_seq.advance();
+            self.attachment_dialog.invalidate();
+        }
         if self
             .worker
             .as_ref()
@@ -277,6 +301,7 @@ impl App {
         }
         self.account = None;
         self.editor = None;
+        self.attachment_dialog.invalidate();
         self.password_warning_dismissed = false;
         self.probed_server = None;
         self.username.clear();
@@ -411,6 +436,9 @@ impl App {
                 if let Some(dialog) = &mut self.account {
                     dialog.resolve(result);
                 }
+                if matches!(self.archive.attachments, Load::Empty) {
+                    self.refresh_attachments();
+                }
             }
             Event::SavedDocument(result) if self.user.is_some() && self.editor.is_some() => {
                 self.observe(result.as_ref().map_err(|error| *error));
@@ -421,6 +449,9 @@ impl App {
                         self.archive.document_id = Some(document.meta.id.clone());
                         self.archive.reselect = Some(document.meta.id.clone());
                         self.archive.document = Load::Ready(document);
+                        self.attachment_dialog.invalidate();
+                        self.archive.confirm_delete = None;
+                        self.refresh_attachments();
                         self.archive.reload_message = Some(Notice::new(Key::DocumentSaved, false));
                         self.send(Command::Departments);
                         self.fetch_results();
@@ -448,6 +479,42 @@ impl App {
                     Ok(document) => Load::Ready(document),
                     Err(error) => Load::Failed(error),
                 };
+                self.refresh_attachments();
+            }
+            Event::Attachments(id, seq, result)
+                if self.archive.showing_document(&id)
+                    && self.archive.attachments_seq.accepts(seq) =>
+            {
+                self.observe(result.as_ref().map_err(|error| *error));
+                self.archive.attachments = match result {
+                    Ok(files) => Load::Ready(files),
+                    Err(error) => Load::Failed(error),
+                };
+            }
+            Event::AttachmentTransfer(id, action, result)
+                if self.archive.attachment_transfer.as_deref() == Some(id.as_str()) =>
+            {
+                self.archive.attachment_transfer = None;
+                if self.archive.showing_document(&id) {
+                    self.observe(result);
+                    self.archive.reload_message = Some(match result {
+                        Ok(()) => Notice::new(
+                            match action {
+                                AttachmentAction::Upload => Key::AttachmentUploaded,
+                                AttachmentAction::Download => Key::AttachmentSaved,
+                                AttachmentAction::Delete => Key::AttachmentDeleted,
+                            },
+                            false,
+                        ),
+                        Err(NetError::Api(shared::ErrorCode::PayloadTooLarge)) => {
+                            Notice::new(Key::AttachmentTooLarge, true)
+                        }
+                        Err(error) => Notice::new(error.key(), true),
+                    });
+                    if !matches!(action, AttachmentAction::Download) {
+                        self.refresh_attachments();
+                    }
+                }
             }
             Event::GuestAvailability(server, Some(allowed)) if server == self.server.trim() => {
                 self.guest_availability = Some((server, allowed));
@@ -582,8 +649,57 @@ impl App {
         }) {
             self.archive.document = Load::Loading;
             self.archive.document_id = Some(id);
+            self.archive.attachments = Load::Empty;
+            self.archive.attachments_seq.advance();
+            self.archive.confirm_delete = None;
+            self.attachment_dialog.invalidate();
             self.connecting_if_offline();
         }
+    }
+
+    fn refresh_attachments(&mut self) {
+        if let Load::Ready(document) = &self.archive.document {
+            let id = document.meta.id.clone();
+            let seq = self.archive.attachments_seq.advance();
+            if self.send(Command::Attachments { id, seq }) {
+                self.archive.attachments = Load::Loading;
+            }
+        }
+    }
+
+    fn start_transfer(&mut self, id: String, command: Command) {
+        if self.archive.attachment_transfer.is_none() && self.send(command) {
+            self.archive.attachment_transfer = Some(id);
+        }
+    }
+
+    fn handle_attachment_selection(&mut self) {
+        let Some((selection, path)) = self.attachment_dialog.poll() else {
+            return;
+        };
+        let dialog::Selection { id, name } = selection;
+        if self.user.is_none() || !self.archive.showing_document(&id) {
+            return;
+        }
+        let command = match name {
+            Some(name) => Command::DownloadAttachment {
+                id: id.clone(),
+                name,
+                path,
+            },
+            None if self
+                .user
+                .as_ref()
+                .is_some_and(|user| user.info.role == Role::Staff) =>
+            {
+                Command::UploadAttachment {
+                    id: id.clone(),
+                    path,
+                }
+            }
+            None => return,
+        };
+        self.start_transfer(id, command);
     }
 
     fn shortcuts_available(&self) -> bool {
@@ -652,7 +768,7 @@ impl App {
             .map(|notice| (notice.key, notice.error, opacity))
     }
 
-    fn archive_ui(&mut self, ui: &mut Ui, lang: Lang) {
+    fn archive_ui(&mut self, ui: &mut Ui, lang: Lang, frame: &eframe::Frame) {
         let staff = self
             .user
             .as_ref()
@@ -725,9 +841,15 @@ impl App {
             lang,
             &self.archive.document,
             &mut self.archive.markdown_cache,
-            self.archive.document_seq.current(),
-            pinned,
-            staff,
+            viewer::ViewState {
+                version: self.archive.document_seq.current(),
+                pinned,
+                staff,
+                attachments: &self.archive.attachments,
+                busy: self.archive.attachment_transfer.is_some() || self.attachment_dialog.busy(),
+                transferring: self.archive.attachment_transfer.is_some(),
+                confirm_delete: &mut self.archive.confirm_delete,
+            },
         );
         if let Some(id) = self.archive.document_id.clone() {
             match action {
@@ -752,6 +874,28 @@ impl App {
                         self.archive.reload_message =
                             Some(Notice::new(Key::ReferenceCopied, false));
                     }
+                }
+                viewer::Action::RetryAttachments => self.refresh_attachments(),
+                viewer::Action::Attach | viewer::Action::SaveAttachment(_) => {
+                    let name = match action {
+                        viewer::Action::SaveAttachment(name) => Some(name),
+                        _ => None,
+                    };
+                    let selection = dialog::Selection { id, name };
+                    if self
+                        .attachment_dialog
+                        .start(frame, ui.ctx(), lang, selection)
+                        .is_err()
+                    {
+                        self.archive.reload_message = Some(Notice::new(Key::AttachmentIo, true));
+                    }
+                }
+                viewer::Action::DeleteAttachment(name) => {
+                    let command = Command::DeleteAttachment {
+                        id: id.clone(),
+                        name,
+                    };
+                    self.start_transfer(id, command);
                 }
                 viewer::Action::None => {}
             }
@@ -822,6 +966,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let had_account_dialog = self.account.is_some();
         self.receive();
+        self.handle_attachment_selection();
         if had_account_dialog && self.account.is_none() {
             accounts::clear_password_history(ctx);
         }
@@ -858,7 +1003,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let status = status::show(
             ui,
             &mut self.preferences.lang,
@@ -897,7 +1042,7 @@ impl eframe::App for App {
                         });
                     });
             }
-            self.archive_ui(ui, lang);
+            self.archive_ui(ui, lang, frame);
             if let Some(action) = self
                 .editor
                 .as_mut()
@@ -1010,6 +1155,23 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn attachment_results_only_apply_to_the_visible_document() {
+        let document: Document = serde_json::from_value(serde_json::json!({
+            "meta": {"id":"open","title":"Guide","department":"Operations","tags":[],"access":"public","updated":"2026-02-02"},
+            "body":""
+        })).unwrap();
+        let mut archive = Archive {
+            document_id: Some(document.meta.id.clone()),
+            document: Load::Ready(document),
+            ..Archive::default()
+        };
+        assert!(archive.showing_document("open"));
+        assert!(!archive.showing_document("other"));
+        archive.document = Load::Loading;
+        assert!(!archive.showing_document("open"));
     }
 
     #[test]
