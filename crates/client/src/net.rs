@@ -674,6 +674,8 @@ impl Event {
 pub(crate) struct ResultRow {
     pub meta: DocumentMeta,
     pub snippet: Option<String>,
+    /// Matched word inside `snippet`, in characters.
+    pub highlight: Option<(u32, u32)>,
 }
 
 struct Session {
@@ -889,6 +891,7 @@ fn start_request(
                             .map(|hit| ResultRow {
                                 meta: hit.meta,
                                 snippet: Some(hit.snippet),
+                                highlight: hit.highlight,
                             })
                             .collect()
                     }),
@@ -903,6 +906,7 @@ fn start_request(
                             .map(|item| ResultRow {
                                 meta: item.meta,
                                 snippet: item.snippet,
+                                highlight: None,
                             })
                             .collect()
                     }),
