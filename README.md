@@ -15,7 +15,9 @@ Use o Arkhive para buscar e ler documentos internos. Os arquivos ficam em Markdo
 5. No menu Iniciar, abra Arkhive.
 6. Entre com uma das contas abaixo.
 
-### Executar a versão 1.3.0 pelo código-fonte
+Se você instalou a versão 1.3.0, consulte o [guia daquela versão](https://github.com/ppolkadot/arkhive/blob/v1.3.0/README.md). Os passos abaixo descrevem o código-fonte atual.
+
+### Executar pelo código-fonte
 
 No Windows, use o Rust 1.99 ou mais recente com MSVC. Instale as ferramentas de C++ do Visual Studio e o Windows SDK. Abra o PowerShell na pasta do projeto.
 
@@ -65,9 +67,9 @@ A data de revisão é opcional. Use o formato YYYY-MM-DD ou deixe o campo vazio 
 
 **Copiar referência** copia o título e o identificador do documento. **Imprimir** abre uma página temporária no navegador. O Arkhive remove as páginas da sessão quando você sai da conta ou fecha o aplicativo normalmente.
 
-A equipe pode anexar arquivos PNG, JPG, JPEG, PDF, TXT e CSV. Cada documento aceita até 10 anexos, com até 10 MiB por arquivo. Quem tem acesso ao documento pode baixar um anexo com **Salvar como**. Para remover um anexo, clique em **Excluir** e depois em **Confirmar exclusão**.
+A equipe pode anexar arquivos PNG, JPG, JPEG, PDF, TXT e CSV. Cada documento aceita até 10 anexos, com até 10 MiB por arquivo. Quem tem acesso ao documento pode baixar um anexo com **Salvar como**. Para remover um anexo, clique em **Excluir** na lista de anexos e confirme em **Excluir** na janela que abrir.
 
-Abra o menu Idioma e exibição na barra inferior para escolher Português ou Inglês ou ativar Reduzir movimento. O aplicativo salva a preferência de movimento neste computador. Para escolher o idioma inicial, defina `client.locale` como `"pt-BR"` ou `"en-US"`.
+Clique em **PT** ou **EN** ao lado da engrenagem na barra inferior para escolher o idioma ou ativar **Reduzir movimento**. O aplicativo salva a preferência de movimento neste computador. Para escolher o idioma inicial, defina `client.locale` como `"pt-BR"` ou `"en-US"`.
 
 O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor está protegida.
 
@@ -79,6 +81,12 @@ O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor
 | Seta para cima ou para baixo | Move a seleção nos resultados |
 | Enter | Abre o documento selecionado ou envia o formulário de entrada |
 | Esc | Limpa o campo de busca. Se estiver vazio, limpa a seleção |
+| Ctrl+N | Abre o editor para criar um documento (equipe) |
+| Ctrl+E | Abre o documento atual no editor (equipe) |
+| Ctrl+S | Salva o documento no editor |
+| Page Up ou Page Down | Rola o documento aberto |
+| Home ou End | Vai ao início ou ao fim do documento, exceto se o foco estiver no campo de busca com texto |
+| Ctrl+Home ou Ctrl+End | Vai ao início ou ao fim do documento aberto |
 
 ### Problemas comuns
 
@@ -87,6 +95,8 @@ O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor
 3. Se o aplicativo indicar que o nome de usuário ou a senha está incorreto, confira as letras maiúsculas da senha. Depois de muitas tentativas seguidas, espere um minuto.
 
 ## Capturas de tela
+
+As imagens mostram a interface do código-fonte atual. Veja as [capturas da versão 1.3.0](https://github.com/ppolkadot/arkhive/blob/v1.3.0/README.md#capturas-de-tela) no guia daquela versão.
 
 ![Arkhive em português com resultados de busca e um documento aberto](assets/screenshot-pt.png)
 
@@ -116,7 +126,7 @@ O servidor resolve os caminhos relativos a partir da pasta do arquivo de configu
 
 Para criar o primeiro administrador, configure `ARKHIVE_USERS` no `.env` do servidor. Use o formato `username:password:admin:Nome de exibição` entre aspas simples. Reinicie o servidor e entre com essa conta. A função `admin` dá acesso aos documentos da equipe e à administração de contas. As contas padrão `staff` e `visitor` não têm acesso administrativo.
 
-Abra **Admin** na barra inferior para criar contas, mudar a **Função**, redefinir senhas e desativar ou reativar contas. Edite as contas do `.env` no próprio arquivo. Se sua conta for gerenciada pelo aplicativo, clique no seu nome na barra inferior para alterar o nome de exibição ou a senha. Trocar ou redefinir a senha, ou desativar a conta, encerra as sessões anteriores.
+Se você é administrador, clique no seu nome na barra inferior e escolha **Gerenciar contas**. Ali você pode criar contas, mudar a **Função**, redefinir senhas e desativar ou reativar contas. Edite as contas do `.env` no próprio arquivo. Se sua conta for gerenciada pelo aplicativo, clique no seu nome na barra inferior para alterar o nome de exibição ou a senha. Trocar ou redefinir a senha, ou desativar a conta, encerra as sessões anteriores.
 
 ## Como usar o aplicativo em outro computador
 
