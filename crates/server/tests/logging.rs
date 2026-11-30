@@ -52,6 +52,18 @@ async fn document_logs_omit_credentials_and_content() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let document: Document = common::json(response).await;
     let response = server
+        .client
+        .put(server.url(&format!("/documents/{}", document.meta.id)))
+        .bearer_auth(&token)
+        .json(&json!({
+            "title": TITLE, "department": "Operations", "tags": [],
+            "access": "internal", "body": BODY, "revision": document.revision,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = server
         .get(&format!("/documents/{}", document.meta.id), Some(&token))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -87,6 +99,10 @@ async fn document_logs_omit_credentials_and_content() {
     );
     assert!(
         logs.lines()
+            .any(|line| line.contains("audit:") && line.contains("action=\"update\""))
+    );
+    assert!(
+        logs.lines()
             .any(|line| line.contains("access:") && line.contains("action=\"view\""))
     );
     assert!(
@@ -97,8 +113,7 @@ async fn document_logs_omit_credentials_and_content() {
         logs.lines()
             .any(|line| line.contains("audit:") && line.contains("action=\"upload\""))
     );
-    // Document ids are logged by design. Titles, bodies and file names are not.
-    for canary in [PASSWORD, &token, TITLE, BODY, FILE] {
+    for canary in [PASSWORD, &token, TITLE, BODY, FILE, &document.meta.id] {
         assert!(!logs.contains(canary));
     }
 }

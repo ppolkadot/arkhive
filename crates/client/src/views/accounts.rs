@@ -85,7 +85,7 @@ impl Dialog {
         };
     }
 
-    pub fn show(&mut self, ctx: &Context, lang: Lang) -> Option<Action> {
+    pub fn show(&mut self, ctx: &Context, lang: Lang, username: &str) -> Option<Action> {
         let title = match self.page {
             Page::Profile(..) => Key::Profile,
             Page::Users => Key::Users,
@@ -100,7 +100,7 @@ impl Dialog {
                 .add_enabled_ui(!self.pending, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(ctx.content_rect().height() * 0.62)
-                        .show(ui, |ui| self.body(ui, lang))
+                        .show(ui, |ui| self.body(ui, lang, username))
                         .inner
                 })
                 .inner;
@@ -138,7 +138,7 @@ impl Dialog {
         None
     }
 
-    fn body(&mut self, ui: &mut Ui, lang: Lang) -> Option<AccountsCommand> {
+    fn body(&mut self, ui: &mut Ui, lang: Lang, username: &str) -> Option<AccountsCommand> {
         match &mut self.page {
             Page::Users => {
                 if ui.button(t(lang, Key::NewUser)).clicked() {
@@ -189,7 +189,9 @@ impl Dialog {
                                 if ui.button(t(lang, Key::Edit)).clicked() {
                                     next = Some(Page::Edit(user.clone(), user.disabled));
                                 }
-                                if ui.button(t(lang, Key::ResetPassword)).clicked() {
+                                if user.username != username
+                                    && ui.button(t(lang, Key::ResetPassword)).clicked()
+                                {
                                     next = Some(Page::Reset(
                                         user.username.clone(),
                                         Default::default(),

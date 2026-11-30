@@ -152,7 +152,7 @@ fn header(ui: &mut Ui, lang: Lang, document: &Document) {
                     .size(13.0)
                     .color(theme::MUTED),
             );
-            if meta.is_overdue(chrono::Utc::now().date_naive()) {
+            if meta.is_overdue(chrono::Local::now().date_naive()) {
                 theme::chip(ui, t(lang, Key::Overdue), theme::ERROR);
             }
         });

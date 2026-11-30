@@ -1,4 +1,4 @@
-use std::fs::{self, DirEntry, Metadata};
+use std::fs::{self, DirEntry, File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,13 +97,26 @@ pub fn list(root: &Path, id: &str) -> Result<Vec<AttachmentInfo>, AppError> {
     Ok(files)
 }
 
-pub fn download(root: &Path, id: &str, name: &str) -> Result<(PathBuf, u64), AppError> {
+pub fn download(root: &Path, id: &str, name: &str) -> Result<(File, u64), AppError> {
     let path = find(root, id, name)?;
-    let len = fs::metadata(&path).map_err(storage_error)?.len();
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(storage_error)?;
+    let metadata = file.metadata().map_err(storage_error)?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(AppError::NotFound);
+    }
+    let len = metadata.len();
     if len > MAX_ATTACHMENT_BYTES as u64 {
         return Err(AppError::PayloadTooLarge);
     }
-    Ok((path, len))
+    Ok((file, len))
 }
 
 pub fn delete(root: &Path, id: &str, name: &str) -> Result<(), AppError> {

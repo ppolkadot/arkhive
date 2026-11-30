@@ -149,6 +149,7 @@ pub struct App {
     user: Option<User>,
     account: Option<accounts::Dialog>,
     editor: Option<editor::Dialog>,
+    print_dir: Option<tempfile::TempDir>,
     attachment_dialog: dialog::Dialog,
     password_warning_dismissed: bool,
     connection: Connection,
@@ -158,7 +159,7 @@ pub struct App {
 }
 
 pub fn run(config: Result<ClientConfig, ConfigError>) -> eframe::Result {
-    crate::print::purge();
+    crate::print::purge_legacy_files();
     let lang = Lang::from_locale(sys_locale::get_locale().as_deref());
     let icon = image::load_from_memory_with_format(theme::ICON, image::ImageFormat::Png)
         .ok()
@@ -244,6 +245,7 @@ impl App {
             user: None,
             account: None,
             editor: None,
+            print_dir: None,
             attachment_dialog: dialog::Dialog::default(),
             password_warning_dismissed: false,
             connection: Connection::Offline,
@@ -255,6 +257,7 @@ impl App {
 
     fn send(&mut self, command: Command) -> bool {
         if matches!(command, Command::Accounts(AccountsCommand::Change(_))) {
+            self.archive.reload_pending = false;
             self.archive.attachment_transfer = None;
             self.archive.attachments = Load::Empty;
             self.archive.attachments_seq.advance();
@@ -267,10 +270,19 @@ impl App {
         {
             true
         } else {
-            self.worker = None;
-            self.end_session(Some(Key::WorkerUnavailable));
+            self.worker_failed();
             false
         }
+    }
+
+    fn worker_failed(&mut self) {
+        let draft = self.editor.take().filter(editor::Dialog::dirty);
+        self.worker = None;
+        self.end_session(Some(Key::WorkerUnavailable));
+        self.editor = draft.map(|mut editor| {
+            editor.connection_lost();
+            editor
+        });
     }
 
     fn submit(&mut self, action: login::Submit, ctx: &Context) {
@@ -296,9 +308,8 @@ impl App {
     }
 
     fn end_session(&mut self, error: Option<Key>) {
-        if self.user.take().is_some() {
-            crate::print::purge();
-        }
+        self.user = None;
+        self.print_dir = None;
         self.account = None;
         self.editor = None;
         self.attachment_dialog.invalidate();
@@ -400,6 +411,14 @@ impl App {
                     Err(error) => Notice::new(error.key(), true),
                 });
             }
+            Event::SessionInfo(Ok(info)) if self.user.is_some() => {
+                if !info.default_password {
+                    self.password_warning_dismissed = false;
+                }
+                if let Some(user) = &mut self.user {
+                    user.info = info;
+                }
+            }
             Event::Accounts(result) if self.user.is_some() => {
                 if let Some(user) = &mut self.user {
                     match &result {
@@ -417,8 +436,13 @@ impl App {
                         _ => {}
                     }
                 }
-                if matches!(result, Ok(AccountsReply::PasswordChanged)) {
-                    self.archive.reload_pending = false;
+                if matches!(
+                    result,
+                    Ok(AccountsReply::PasswordChanged
+                        | AccountsReply::Reset
+                        | AccountsReply::User(_))
+                ) {
+                    self.send(Command::SessionInfo);
                 }
                 if matches!(result, Ok(AccountsReply::PasswordChanged))
                     || matches!(self.archive.results, Load::Loading)
@@ -523,10 +547,7 @@ impl App {
             Event::SessionExpired if self.user.is_some() => {
                 self.end_session(Some(Key::SessionExpired))
             }
-            Event::WorkerUnavailable => {
-                self.worker = None;
-                self.end_session(Some(Key::WorkerUnavailable));
-            }
+            Event::WorkerUnavailable => self.worker_failed(),
             _ => {}
         }
     }
@@ -717,7 +738,7 @@ impl App {
             match self
                 .archive
                 .selection
-                .handle(key, count, self.archive.query.is_empty())
+                .handle(key, count, self.archive.query.trim().is_empty())
             {
                 KeyAction::None => {}
                 KeyAction::ScrollTo(index) => self.archive.scroll_to = Some(index),
@@ -787,7 +808,7 @@ impl App {
                 reload_message,
             },
         );
-        if bar.new_document && self.editor.is_none() {
+        if bar.new_document && self.editor.is_none() && self.account.is_none() {
             self.editor = Some(editor::Dialog::new(None));
         }
         if bar.reload && self.send(Command::Reload) {
@@ -856,13 +877,15 @@ impl App {
                 viewer::Action::Retry => self.open_document(id),
                 viewer::Action::Pin => self.toggle_pin(id),
                 viewer::Action::Edit => {
-                    if let Load::Ready(document) = &self.archive.document {
+                    if self.account.is_none()
+                        && let Load::Ready(document) = &self.archive.document
+                    {
                         self.editor = Some(editor::Dialog::new(Some(document)));
                     }
                 }
                 viewer::Action::Print => {
                     if let Load::Ready(document) = &self.archive.document
-                        && crate::print::open(lang, document).is_err()
+                        && crate::print::open(&mut self.print_dir, lang, document).is_err()
                     {
                         self.archive.reload_message = Some(Notice::new(Key::PrintFailed, true));
                     }
@@ -970,11 +993,6 @@ impl eframe::App for App {
         if had_account_dialog && self.account.is_none() {
             accounts::clear_password_history(ctx);
         }
-        if self.user.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        self.search_keys(ctx, now);
         if ctx.input(|input| input.viewport().close_requested())
             && self
                 .editor
@@ -983,6 +1001,11 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        if self.user.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.search_keys(ctx, now);
         if self.archive.debounce.take_due(now) {
             self.fetch_results();
         }
@@ -1023,11 +1046,12 @@ impl eframe::App for App {
             theme::animated(ui, egui::Id::unique("archive-notice"), false);
         }
         if let Some(user) = &self.user {
-            if status.profile {
-                self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
-            }
-            if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
-                self.account = Some(accounts::Dialog::users());
+            if self.account.is_none() && self.editor.is_none() {
+                if status.profile {
+                    self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
+                } else if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
+                    self.account = Some(accounts::Dialog::users());
+                }
             }
             if warning_opacity > 0.0 {
                 egui::Panel::top("default-password")
@@ -1044,33 +1068,10 @@ impl eframe::App for App {
             }
             self.archive_ui(ui, lang, frame);
             if let Some(action) = self
-                .editor
-                .as_mut()
-                .and_then(|editor| editor.show(ui.ctx(), lang))
-            {
-                match action {
-                    editor::Action::Close => self.editor = None,
-                    editor::Action::Exit => {
-                        self.editor = None;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    editor::Action::Reload(id) => {
-                        let seq = self.archive.document_seq.advance();
-                        self.send(Command::OpenDocument { seq, id });
-                    }
-                    editor::Action::Save(save) => {
-                        if !self.send(Command::SaveDocument(save))
-                            && let Some(editor) = self.editor.as_mut()
-                        {
-                            editor.save_failed(NetError::WorkerUnavailable);
-                        }
-                    }
-                }
-            }
-            if let Some(action) = self
                 .account
                 .as_mut()
-                .and_then(|dialog| dialog.show(ui.ctx(), lang))
+                .zip(self.user.as_ref())
+                .and_then(|(dialog, user)| dialog.show(ui.ctx(), lang, &user.info.username))
             {
                 match action {
                     accounts::Action::Close => self.account = None,
@@ -1085,6 +1086,27 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     self.login_ui(ui, lang);
                 });
+        }
+        let connected = self.user.is_some() && self.worker.is_some();
+        if let Some(action) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.show(ui.ctx(), lang, connected))
+        {
+            match action {
+                editor::Action::Close => self.editor = None,
+                editor::Action::Exit => {
+                    self.editor = None;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                editor::Action::Reload(id) => {
+                    let seq = self.archive.document_seq.advance();
+                    self.send(Command::OpenDocument { seq, id });
+                }
+                editor::Action::Save(save) => {
+                    self.send(Command::SaveDocument(save));
+                }
+            }
         }
     }
 
@@ -1104,7 +1126,7 @@ fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<Search
     let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
     let focus = ctx.memory(|memory| memory.focused());
     let query_focused = focus.is_none() || focus == Some(search::input_id());
-    if !query_focused && ctx.egui_wants_keyboard_input() {
+    if egui::Popup::is_any_open(ctx) || (!query_focused && ctx.text_edit_focused()) {
         return (focus_search, None);
     }
     let key = ctx.input_mut(|input| {

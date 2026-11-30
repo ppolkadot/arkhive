@@ -320,7 +320,7 @@ fn row(ui: &mut Ui, lang: Lang, row: &ResultRow, selected: bool, height: f32) ->
             t(lang, Key::Review),
             due.format(format)
         ));
-        if row.meta.is_overdue(chrono::Utc::now().date_naive()) {
+        if row.meta.is_overdue(chrono::Local::now().date_naive()) {
             color = theme::ERROR;
         }
     }
