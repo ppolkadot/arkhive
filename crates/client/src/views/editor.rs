@@ -1,5 +1,5 @@
 use eframe::egui::{self, Context, Id, Modal, TextEdit, Ui};
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui_commonmark::CommonMarkCache;
 use shared::api::{
     MAX_DEPARTMENT_NAME, MAX_DOCUMENT_REQUEST_BYTES, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS,
 };
@@ -8,6 +8,7 @@ use shared::{AccessLevel, Document, DocumentDraft, DocumentUpdate, ErrorCode, pa
 use crate::i18n::{Key, Lang, t};
 use crate::net::{DocumentSave, NetError};
 use crate::theme;
+use crate::views::viewer;
 
 pub enum Action {
     Close,
@@ -181,9 +182,7 @@ impl Dialog {
                         if self.preview {
                             ui.heading(&self.fields.title);
                             ui.label(&self.fields.department);
-                            CommonMarkViewer::new()
-                                .explicit_image_uri_scheme(true)
-                                .show(ui, &mut self.cache, &self.fields.body);
+                            viewer::render_markdown(ui, &mut self.cache, &self.fields.body);
                         } else {
                             self.write_form(ui, lang);
                         }
