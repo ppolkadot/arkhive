@@ -803,12 +803,15 @@ impl App {
         if let Some(scroll) = read_viewer_keys(ctx, available, self.archive.query.is_empty()) {
             self.archive.viewer_scroll = Some(scroll);
         }
-        if available
-            && self.is_staff()
-            && let Load::Ready(document) = &self.archive.document
-            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::E))
-        {
-            self.editor = Some(editor::Dialog::new(Some(document)));
+        let has_document = matches!(self.archive.document, Load::Ready(_));
+        match read_editor_shortcut(ctx, available, self.is_staff(), has_document) {
+            Some(EditorShortcut::New) => self.editor = Some(editor::Dialog::new(None)),
+            Some(EditorShortcut::Edit) => {
+                if let Load::Ready(document) = &self.archive.document {
+                    self.editor = Some(editor::Dialog::new(Some(document)));
+                }
+            }
+            None => {}
         }
         if let Some(key) = key {
             let count = match &self.archive.results {
@@ -1364,6 +1367,36 @@ fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<Search
     (focus_search, key)
 }
 
+enum EditorShortcut {
+    New,
+    Edit,
+}
+
+/// Ctrl+N opens a new document, Ctrl+E the one on screen. Both need staff and no open modal.
+fn read_editor_shortcut(
+    ctx: &Context,
+    available: bool,
+    staff: bool,
+    has_document: bool,
+) -> Option<EditorShortcut> {
+    if !available || !staff {
+        return None;
+    }
+    // On macOS Ctrl+N and Ctrl+E move the caret inside text fields.
+    if ctx.os() == egui::os::OperatingSystem::Mac && ctx.text_edit_focused() {
+        return None;
+    }
+    ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::CTRL, EguiKey::N) {
+            Some(EditorShortcut::New)
+        } else if has_document && input.consume_key(Modifiers::CTRL, EguiKey::E) {
+            Some(EditorShortcut::Edit)
+        } else {
+            None
+        }
+    })
+}
+
 /// PageUp and PageDown always scroll the viewer. Home and End do too, unless a
 /// non-empty search field needs them for the caret. Ctrl+Home and Ctrl+End always do.
 fn read_viewer_keys(ctx: &Context, available: bool, query_empty: bool) -> Option<viewer::Scroll> {
@@ -1479,6 +1512,96 @@ mod tests {
             assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowDown)));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn editor_shortcuts_need_staff_and_no_open_modal() {
+        let context = Context::default();
+        let ctrl = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let read = |events, available, staff, has_document| {
+            let mut found = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| found = read_editor_shortcut(ui.ctx(), available, staff, has_document),
+            );
+            output.textures_delta.clear();
+            found
+        };
+
+        assert!(matches!(
+            read(vec![ctrl(EguiKey::N)], true, true, false),
+            Some(EditorShortcut::New)
+        ));
+        assert!(read(vec![ctrl(EguiKey::N)], true, false, false).is_none());
+        assert!(read(vec![ctrl(EguiKey::N)], false, true, false).is_none());
+        assert!(matches!(
+            read(vec![ctrl(EguiKey::E)], true, true, true),
+            Some(EditorShortcut::Edit)
+        ));
+        assert!(read(vec![ctrl(EguiKey::E)], true, true, false).is_none());
+        assert!(read(vec![ctrl(EguiKey::E)], true, false, true).is_none());
+    }
+
+    #[test]
+    fn editor_shortcuts_leave_mac_caret_keys_to_a_focused_field() {
+        let ctrl = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let read = |os, events: Vec<egui::Event>| {
+            let context = Context::default();
+            context.set_os(os);
+            let mut text = String::from("soup");
+            let mut found = None;
+            let mut left = 0;
+            for events in [vec![], events] {
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response =
+                            ui.add(egui::TextEdit::singleline(&mut text).id(search::input_id()));
+                        response.request_focus();
+                        found = read_editor_shortcut(ui.ctx(), true, true, true);
+                        left = ui.input(|input| {
+                            input
+                                .events
+                                .iter()
+                                .filter(|event| matches!(event, egui::Event::Key { .. }))
+                                .count()
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            (found, left)
+        };
+
+        let mac = egui::os::OperatingSystem::Mac;
+        let windows = egui::os::OperatingSystem::Windows;
+        for key in [EguiKey::N, EguiKey::E] {
+            let (found, left) = read(mac, vec![ctrl(key)]);
+            assert!(found.is_none());
+            assert_eq!(left, 1, "the field keeps the key");
+        }
+        assert!(matches!(
+            read(windows, vec![ctrl(EguiKey::N)]).0,
+            Some(EditorShortcut::New)
+        ));
     }
 
     #[test]
