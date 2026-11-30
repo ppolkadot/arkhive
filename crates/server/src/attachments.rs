@@ -1,5 +1,5 @@
-use std::fs::{self, DirEntry, File, Metadata};
-use std::io::{self, Read};
+use std::fs::{self, DirEntry, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -97,17 +97,13 @@ pub fn list(root: &Path, id: &str) -> Result<Vec<AttachmentInfo>, AppError> {
     Ok(files)
 }
 
-pub fn download(root: &Path, id: &str, name: &str) -> Result<Vec<u8>, AppError> {
+pub fn download(root: &Path, id: &str, name: &str) -> Result<(PathBuf, u64), AppError> {
     let path = find(root, id, name)?;
-    let file = File::open(path).map_err(storage_error)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(storage_error)?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
+    let len = fs::metadata(&path).map_err(storage_error)?.len();
+    if len > MAX_ATTACHMENT_BYTES as u64 {
         return Err(AppError::PayloadTooLarge);
     }
-    Ok(bytes)
+    Ok((path, len))
 }
 
 pub fn delete(root: &Path, id: &str, name: &str) -> Result<(), AppError> {
@@ -213,7 +209,7 @@ fn reserved(stem: &str) -> bool {
     matches!(stem, "con" | "prn" | "aux" | "nul")
         || matches!(
             stem.as_bytes(),
-            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
         )
 }
 
@@ -295,10 +291,16 @@ mod tests {
             ("AUX.csv", "file-aux.csv"),
             ("COM1.txt", "file-com1.txt"),
             ("lpt9.jpg", "file-lpt9.jpg"),
+            ("com0.txt", "file-com0.txt"),
+            ("a<b>c\"d|e?f*g.txt", "a-b-c-d-e-f-g.txt"),
         ] {
             assert_eq!(sanitize(input).as_deref(), Some(expected));
         }
         assert!(sanitize("... .txt").is_none());
+        assert!(sanitize("<>|?*.txt").is_none());
+        let edge = sanitize(&format!("{}-tail.txt", "a".repeat(NAME_LIMIT - 4))).unwrap();
+        assert!(edge.len() <= NAME_LIMIT);
+        assert!(!edge.trim_end_matches(".txt").ends_with('-'));
         assert!(sanitize("word.docx").is_none());
         assert!(!valid_document_id("../doc"));
         assert!(!valid_document_id("con"));

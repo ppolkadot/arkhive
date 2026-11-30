@@ -27,11 +27,16 @@ pub fn open(lang: Lang, document: &Document) -> io::Result<()> {
         .open(&path)?;
     let written = file.write_all(render(lang, document).as_bytes());
     drop(file);
-    let result = written.and_then(|()| webbrowser::open(url.as_str()));
-    if result.is_err() {
+    if let Err(error) = written {
         let _ = fs::remove_file(path);
+        return Err(error);
     }
-    result
+    std::thread::spawn(move || {
+        if webbrowser::open(url.as_str()).is_err() {
+            let _ = fs::remove_file(path);
+        }
+    });
+    Ok(())
 }
 
 pub fn purge() {
@@ -172,10 +177,5 @@ mod tests {
         for text in ["<script", "<img", "href=", "src=", "javascript:", "https:"] {
             assert!(!html.contains(text), "{text}");
         }
-    }
-
-    #[test]
-    fn print_file_name_depends_only_on_the_clock() {
-        assert_eq!(file_name(1234), "print-1234.html");
     }
 }

@@ -25,6 +25,7 @@ async fn document_logs_omit_credentials_and_content() {
     const PASSWORD: &str = "logging-password-canary-8810";
     const TITLE: &str = "Uppercase Title Canary 4259";
     const BODY: &str = "Logging body canary 3391";
+    const FILE: &str = "attachment-canary-5127.txt";
     let buffer = Buffer::default();
     let writer = buffer.clone();
     tracing_subscriber::fmt()
@@ -55,6 +56,27 @@ async fn document_logs_omit_credentials_and_content() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
+    let files = format!("/documents/{}/files", document.meta.id);
+    let boundary = "arkhive-log-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{FILE}\"\r\n\r\nlabels\r\n--{boundary}--\r\n"
+    );
+    let response = server
+        .client
+        .post(server.url(&files))
+        .bearer_auth(&token)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = server.get(&format!("{files}/{FILE}"), Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "labels");
     drop(server);
 
     let bytes = buffer.0.lock().unwrap();
@@ -67,7 +89,16 @@ async fn document_logs_omit_credentials_and_content() {
         logs.lines()
             .any(|line| line.contains("access:") && line.contains("action=\"view\""))
     );
-    for canary in [PASSWORD, &token, TITLE, BODY] {
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("access:") && line.contains("action=\"download\""))
+    );
+    assert!(
+        logs.lines()
+            .any(|line| line.contains("audit:") && line.contains("action=\"upload\""))
+    );
+    // Document ids are logged by design. Titles, bodies and file names are not.
+    for canary in [PASSWORD, &token, TITLE, BODY, FILE] {
         assert!(!logs.contains(canary));
     }
 }

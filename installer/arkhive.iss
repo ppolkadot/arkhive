@@ -89,5 +89,6 @@ end;
 function NeedsInitialCredentials: Boolean;
 begin
   Result := not FileExists(ExpandConstant('{app}\certs\server.pem')) or
-    not FileExists(ExpandConstant('{app}\certs\server.key'));
+    not FileExists(ExpandConstant('{app}\certs\server.key')) or
+    not FileExists(ExpandConstant('{app}\.env'));
 end;
