@@ -130,7 +130,15 @@ impl Dialog {
         });
     }
 
-    pub fn show(&mut self, ctx: &Context, lang: Lang) -> Option<Action> {
+    pub fn connection_lost(&mut self) {
+        self.pending = false;
+        self.reloading = false;
+        self.conflict = false;
+        self.preview = false;
+        self.error = Some(Key::DraftOffline);
+    }
+
+    pub fn show(&mut self, ctx: &Context, lang: Lang, connected: bool) -> Option<Action> {
         let response = Modal::new(Id::unique("document-editor")).show(ctx, |ui| {
             ui.set_width(
                 ctx.content_rect()
@@ -196,7 +204,10 @@ impl Dialog {
                     return self.request_discard(Discard::Reload);
                 }
                 if ui
-                    .add_enabled(!self.conflict, egui::Button::new(t(lang, Key::Save)))
+                    .add_enabled(
+                        connected && !self.conflict,
+                        egui::Button::new(t(lang, Key::Save)),
+                    )
                     .clicked()
                 {
                     return self.save();
@@ -368,5 +379,22 @@ mod tests {
         assert!(editor.conflict);
         assert!(editor.dirty());
         assert_eq!(editor.fields.title, "Draft");
+    }
+
+    #[test]
+    fn connection_loss_unlocks_and_keeps_an_unsaved_draft() {
+        let mut editor = Dialog::new(None);
+        editor.fields.title = "Draft".into();
+        editor.fields.department = "Operations".into();
+        editor.fields.body = "Unsaved steps".into();
+        assert!(matches!(editor.save(), Some(Action::Save(_))));
+        assert!(editor.pending);
+
+        editor.connection_lost();
+
+        assert!(!editor.pending);
+        assert_eq!(editor.error, Some(Key::DraftOffline));
+        assert_eq!(editor.fields.body, "Unsaved steps");
+        assert!(editor.intercept_exit());
     }
 }

@@ -55,7 +55,7 @@ translations! {
     Results => "Search results", "Resultados da busca";
     NoDocuments => "No documents available.", "Nenhum documento disponível.";
     NoResults => "No documents match your search.", "Nenhum documento corresponde à busca.";
-    SelectDocument => "Select a document to read.", "Selecione um documento para ler.";
+    SelectDocument => "Select a document.", "Selecione um documento.";
     Loading => "Loading…", "Carregando…";
     Retry => "Retry", "Tentar novamente";
     Guest => "Guest", "Visitante";
@@ -75,7 +75,7 @@ translations! {
     Files => "Attachments", "Anexos";
     SupportedFiles => "Supported files", "Arquivos aceitos";
     EmptyFiles => "No attachments.", "Sem anexos.";
-    PublicAttachments => "Guest accounts can download files from public documents.", "Visitantes podem baixar os anexos de documentos públicos.";
+    PublicAttachments => "Visitors can download these files.", "Visitantes podem baixar estes arquivos.";
     SaveAttachment => "Save as", "Salvar como";
     DeleteAttachment => "Delete", "Excluir";
     ConfirmDeleteAttachment => "Confirm deletion", "Confirmar exclusão";
@@ -84,7 +84,7 @@ translations! {
     AttachmentDeleted => "Attachment deleted.", "Anexo excluído.";
     AttachmentTooLarge => "Attachments can be up to 10 MiB.", "Cada anexo pode ter até 10 MiB.";
     AttachmentIo => "Could not read or save the file.", "Não foi possível ler ou salvar o arquivo.";
-    PrintFailed => "Could not open the print view.", "Não foi possível abrir a versão para impressão.";
+    PrintFailed => "Could not prepare the print page.", "Não foi possível preparar a página para impressão.";
     Verified => "TLS 1.3 verified", "TLS 1.3 verificado";
     Unconnected => "Not connected", "Sem conexão";
     Connecting => "Connecting…", "Conectando…";
@@ -168,6 +168,7 @@ translations! {
     Timeout => "The server took too long to respond.", "O servidor demorou demais para responder.";
     InvalidResponse => "The server returned an unexpected response.", "O servidor retornou uma resposta inesperada.";
     WorkerUnavailable => "Networking is unavailable. Restart Arkhive.", "A conexão de rede está indisponível. Reinicie o Arkhive.";
+    DraftOffline => "The connection stopped. Copy your changes before restarting Arkhive.", "A conexão caiu. Copie suas alterações antes de reiniciar o Arkhive.";
 }
 
 pub(crate) fn account_name(lang: Lang, role: Role, name: &str) -> &str {

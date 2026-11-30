@@ -574,6 +574,7 @@ pub(crate) enum Command {
     },
     Departments,
     Reload,
+    SessionInfo,
     Accounts(AccountsCommand),
     SaveDocument(DocumentSave),
     OpenDocument {
@@ -641,6 +642,7 @@ pub(crate) enum Event {
     Results(u64, Result<Vec<ResultRow>, NetError>),
     Departments(Result<Vec<String>, NetError>),
     Reload(Result<(), NetError>),
+    SessionInfo(Result<SessionInfo, NetError>),
     Accounts(Result<AccountsReply, NetError>),
     Document(u64, Result<Document, NetError>),
     SavedDocument(Result<Document, NetError>),
@@ -658,6 +660,7 @@ impl Event {
             Self::Results(_, Err(error))
             | Self::Departments(Err(error))
             | Self::Reload(Err(error))
+            | Self::SessionInfo(Err(error))
             | Self::Accounts(Err(error))
             | Self::SavedDocument(Err(error))
             | Self::Document(_, Err(error))
@@ -688,6 +691,7 @@ struct PendingRequests {
     results: Option<AbortHandle>,
     departments: Option<AbortHandle>,
     reload: Option<AbortHandle>,
+    session_info: Option<AbortHandle>,
     accounts: Option<AbortHandle>,
     document: Option<AbortHandle>,
     save: Option<AbortHandle>,
@@ -742,7 +746,7 @@ async fn run(
     let mut renewing = false;
     loop {
         tokio::select! {
-            command = commands.recv() => {
+            command = commands.recv(), if !renewing => {
                 let Some(command) = command else { break };
                 match command {
                     Command::Login { server, username, password } => {
@@ -777,9 +781,6 @@ async fn run(
                         renewing = false;
                     }
                     request => {
-                        if renewing {
-                            continue;
-                        }
                         if let Some(session) = &session {
                             if matches!(request, Command::Accounts(AccountsCommand::Change(_))) {
                                 tasks = JoinSet::new();
@@ -860,6 +861,7 @@ fn start_request(
         Command::Search { .. } | Command::ListDocuments { .. } => &mut pending.results,
         Command::Departments => &mut pending.departments,
         Command::Reload => &mut pending.reload,
+        Command::SessionInfo => &mut pending.session_info,
         Command::Accounts(_) => &mut pending.accounts,
         Command::OpenDocument { .. } => &mut pending.document,
         Command::SaveDocument(_) => &mut pending.save,
@@ -907,6 +909,7 @@ fn start_request(
             ),
             Command::Departments => Event::Departments(api.departments(token).await),
             Command::Reload => Event::Reload(api.reload(token).await),
+            Command::SessionInfo => Event::SessionInfo(api.me(token).await),
             Command::Accounts(command) => Event::Accounts(api.manage(token, command).await),
             Command::OpenDocument { seq, id } => {
                 Event::Document(seq, api.document(token, &id).await)

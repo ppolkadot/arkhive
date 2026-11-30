@@ -204,7 +204,7 @@ async fn get_document(
         Role::Guest => "guest",
         Role::Staff => "staff",
     };
-    tracing::info!(target: "access", user = %user.username, role, doc = %id, action = "view");
+    tracing::info!(target: "access", user = %user.username, role, doc = %crate::documents::document_log_ref(&id), action = "view");
     Ok(Json(document.clone()))
 }
 

@@ -5,20 +5,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 use shared::Document;
+use tempfile::TempDir;
 
 use crate::i18n::{Key, Lang, date, t};
 
-pub fn open(lang: Lang, document: &Document) -> io::Result<()> {
-    let dir = print_dir();
-    fs::create_dir_all(&dir)?;
-    if !is_directory(&dir) {
+pub fn open(session_dir: &mut Option<TempDir>, lang: Lang, document: &Document) -> io::Result<()> {
+    let dir = match session_dir {
+        Some(dir) => dir,
+        None => session_dir.insert(
+            tempfile::Builder::new()
+                .prefix("arkhive-print-")
+                .tempdir()?,
+        ),
+    };
+    if !is_directory(dir.path()) {
         return Err(io::Error::other("invalid print directory"));
     }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let path = dir.join(file_name(nanos));
+    let path = dir.path().join(file_name(nanos));
     let url =
         reqwest::Url::from_file_path(&path).map_err(|()| io::Error::other("invalid print path"))?;
     let mut file = OpenOptions::new()
@@ -31,15 +38,19 @@ pub fn open(lang: Lang, document: &Document) -> io::Result<()> {
         let _ = fs::remove_file(path);
         return Err(error);
     }
-    std::thread::spawn(move || {
+    let browser_path = path.clone();
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
         if webbrowser::open(url.as_str()).is_err() {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(browser_path);
         }
-    });
+    }) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(())
 }
 
-pub fn purge() {
+pub fn purge_legacy_files() {
     let dir = print_dir();
     if !is_directory(&dir) {
         return;
