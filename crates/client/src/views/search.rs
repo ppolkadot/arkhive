@@ -286,11 +286,8 @@ fn rows_view(
                     + egui::vec2(-(theme::CONTROL + theme::space::XS), theme::space::XS),
                 egui::vec2(theme::CONTROL, theme::CONTROL),
             );
-            let pin = ui
-                .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                    pin_button(ui, lang, pinned)
-                })
-                .inner;
+            let mut slot = ui.new_child(UiBuilder::new().max_rect(rect));
+            let pin = pin_button(&mut slot, lang, pinned);
             if pin.clicked() {
                 actions.pin = Some(item.meta.id.clone());
             } else if response.clicked() {
@@ -491,6 +488,41 @@ mod tests {
                 .iter()
                 .any(|label| label == t(Lang::En, Key::Loading))
         );
+    }
+
+    #[test]
+    fn pin_buttons_do_not_push_rows_together() {
+        let load = Load::Ready(vec![row("Opening checklist"), row("Closing checklist")]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let output = run(&ctx, vec![], |ui| {
+            results(
+                ui,
+                Lang::En,
+                Results {
+                    load: &load,
+                    recent: false,
+                    selected: None,
+                    scroll_to: None,
+                    pins: &[],
+                    waiting: None,
+                },
+            );
+        });
+        let bounds = |title: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .iter()
+                .flat_map(|update| update.nodes.iter())
+                .find(|(_, node)| node.label() == Some(title))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap()
+        };
+        let first = bounds("Opening checklist");
+        let second = bounds("Closing checklist");
+        assert!((first.y1 - first.y0 - ROW_HEIGHT as f64).abs() < 0.5);
+        assert!(second.y0 >= first.y1);
     }
 
     #[test]
