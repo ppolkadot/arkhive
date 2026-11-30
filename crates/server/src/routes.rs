@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -9,14 +9,16 @@ use axum::routing::{get, post};
 use axum::{Json, extract};
 use serde::Deserialize;
 use shared::api::{
-    DEFAULT_SEARCH_LIMIT, DEPARTMENTS, DOCUMENTS, GUEST, HEALTH, LOGIN, MAX_DOCUMENT_REQUEST_BYTES,
-    MAX_QUERY_LEN, MAX_SEARCH_LIMIT, ME, RELOAD, SEARCH,
+    DEFAULT_SEARCH_LIMIT, DEPARTMENTS, DOCUMENTS, GUEST, HEALTH, LOGIN,
+    MAX_ATTACHMENT_REQUEST_BYTES, MAX_DOCUMENT_REQUEST_BYTES, MAX_QUERY_LEN, MAX_SEARCH_LIMIT, ME,
+    RELOAD, SEARCH,
 };
 use shared::{
     Document, DocumentListItem, HealthResponse, LoginRequest, LoginResponse, Role, SearchResponse,
     SessionInfo,
 };
 use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
 
 use crate::AppState;
 use crate::auth::AuthUser;
@@ -72,6 +74,19 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .merge(
             crate::documents::write_routes()
                 .layer(RequestBodyLimitLayer::new(MAX_DOCUMENT_REQUEST_BYTES)),
+        )
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            crate::REQUEST_TIMEOUT,
+        ))
+        .merge(
+            crate::documents::file_routes()
+                .layer(DefaultBodyLimit::max(MAX_ATTACHMENT_REQUEST_BYTES))
+                .layer(RequestBodyLimitLayer::new(MAX_ATTACHMENT_REQUEST_BYTES))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    crate::attachments::TRANSFER_TIMEOUT,
+                )),
         )
 }
 

@@ -298,7 +298,7 @@ fn validate_date(front: &str, meta: &DocumentMeta) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn is_valid_id(id: &str) -> bool {
+pub(crate) fn is_valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.split('-').all(|part| {
             !part.is_empty()

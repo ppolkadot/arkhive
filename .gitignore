@@ -23,6 +23,7 @@ config.json
 !config.example.json
 
 # Docs
+data/documents/files/
 *.md
 !README.md
 !data/documents/*.md
