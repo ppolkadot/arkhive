@@ -137,6 +137,9 @@ translations! {
     IndexReloaded => "Documents reloaded.", "Documentos recarregados.";
     Pin => "Pin document", "Fixar documento";
     Unpin => "Unpin document", "Desafixar documento";
+    PayloadTooLarge => "The request exceeds the size limit.", "A solicitação excede o limite de tamanho.";
+    UnsupportedAttachmentType => "Unsupported file type. Use PNG, JPG, JPEG, PDF, TXT or CSV.", "Tipo de arquivo não aceito. Use PNG, JPG, JPEG, PDF, TXT ou CSV.";
+    AttachmentLimitReached => "This document already has 10 attachments.", "Este documento já tem 10 anexos.";
     BadRequest => "The server rejected the request.", "O servidor rejeitou a solicitação.";
     RateLimited => "Too many requests. Try again in a moment.", "Muitas solicitações. Tente novamente em instantes.";
     ServerError => "The server could not complete the request.", "O servidor não conseguiu concluir a solicitação.";

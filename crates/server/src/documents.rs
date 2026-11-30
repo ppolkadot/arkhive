@@ -1,13 +1,18 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::{post, put};
+use axum::extract::{Multipart, State, multipart::MultipartRejection};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use shared::api::{DOCUMENTS, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS};
-use shared::{Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role, parse_iso_date};
+use shared::api::{
+    DOCUMENTS, FILES, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS,
+};
+use shared::{
+    AttachmentInfo, Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role, parse_iso_date,
+};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::Mutex;
@@ -17,7 +22,7 @@ use crate::error::AppError;
 use crate::index::{Index, IndexError, normalize, parse_document};
 use crate::routes::{ApiJson, ApiPath};
 use crate::users::UserStore;
-use crate::{AppState, atomic};
+use crate::{AppState, atomic, attachments};
 
 pub struct DocumentStore {
     dir: PathBuf,
@@ -39,6 +44,14 @@ impl DocumentStore {
             .read()
             .expect("document index lock poisoned")
             .clone()
+    }
+
+    fn require_attachment_parent(&self, role: Role, id: &str) -> Result<(), AppError> {
+        if attachments::valid_document_id(id) && self.snapshot().get(role, id).is_some() {
+            Ok(())
+        } else {
+            Err(AppError::NotFound)
+        }
     }
 
     fn publish(&self, index: Index) {
@@ -159,6 +172,97 @@ pub(crate) fn write_routes() -> Router<AppState> {
     Router::new()
         .route(DOCUMENTS, post(create))
         .route(&format!("{DOCUMENTS}/{{id}}"), put(update))
+}
+
+pub(crate) fn file_routes() -> Router<AppState> {
+    let route = format!("{DOCUMENTS}/{{id}}/{FILES}");
+    Router::new()
+        .route(&route, get(list_files).post(upload_file))
+        .route(
+            &format!("{route}/{{name}}"),
+            get(download_file).delete(delete_file),
+        )
+}
+
+async fn list_files(
+    actor: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Vec<AttachmentInfo>>, AppError> {
+    state.documents.require_attachment_parent(actor.role, &id)?;
+    tokio::task::spawn_blocking(move || attachments::list(&state.documents.dir, &id))
+        .await
+        .map_err(|error| AppError::internal(format!("attachment task failed: {error}")))?
+        .map(Json)
+}
+
+async fn upload_file(
+    StaffUser(actor): StaffUser,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<(StatusCode, Json<AttachmentInfo>), AppError> {
+    state
+        .documents
+        .require_attachment_parent(Role::Staff, &id)?;
+    let multipart = multipart.map_err(|_| AppError::bad_request("Malformed attachment upload"))?;
+    let (name, bytes) = attachments::read_upload(multipart).await?;
+    let file = state
+        .documents
+        .write(move |store| {
+            require_current_staff(&state.users, &actor)?;
+            store.require_attachment_parent(Role::Staff, &id)?;
+            attachments::store(&store.dir, &id, &name, &bytes, || {
+                require_current_staff(&state.users, &actor)
+            })
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(file)))
+}
+
+async fn download_file(
+    actor: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    state.documents.require_attachment_parent(actor.role, &id)?;
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""));
+    let actor_id = actor.username;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = attachments::download(&state.documents.dir, &id, &name)?;
+        tracing::info!(target: "access", actor = %actor_id, doc = %id, action = "download");
+        Ok::<_, AppError>(bytes)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("attachment task failed: {error}")))??;
+    let headers = [
+        (
+            header::CONTENT_DISPOSITION,
+            disposition.map_err(|_| AppError::NotFound)?,
+        ),
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        ),
+        (header::CONTENT_LENGTH, HeaderValue::from(bytes.len())),
+    ];
+    Ok((headers, bytes))
+}
+
+async fn delete_file(
+    StaffUser(actor): StaffUser,
+    State(state): State<AppState>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    state
+        .documents
+        .write(move |store| {
+            require_current_staff(&state.users, &actor)?;
+            store.require_attachment_parent(Role::Staff, &id)?;
+            attachments::delete(&store.dir, &id, &name)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create(

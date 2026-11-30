@@ -77,6 +77,12 @@ fn deserialize_review_due<'de, D: Deserializer<'de>>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentListItem {
     #[serde(flatten)]
     pub meta: DocumentMeta,
@@ -240,6 +246,9 @@ pub enum ErrorCode {
     TokenExpired,
     NotFound,
     BadRequest,
+    PayloadTooLarge,
+    UnsupportedAttachmentType,
+    AttachmentLimitReached,
     RateLimited,
     Internal,
 }
@@ -257,6 +266,20 @@ fn guest_allowed_by_default() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_wire_format_lists_name_and_byte_count() {
+        let info = AttachmentInfo {
+            name: "guide.pdf".into(),
+            size: 1200,
+        };
+        let wire = serde_json::json!({"name":"guide.pdf","size":1200});
+        assert_eq!(serde_json::to_value(&info).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<AttachmentInfo>(wire).unwrap(),
+            info
+        );
+    }
 
     #[test]
     fn role_access_matrix() {
@@ -293,6 +316,15 @@ mod tests {
             (ErrorCode::TokenExpired, "\"token_expired\""),
             (ErrorCode::NotFound, "\"not_found\""),
             (ErrorCode::BadRequest, "\"bad_request\""),
+            (ErrorCode::PayloadTooLarge, "\"payload_too_large\""),
+            (
+                ErrorCode::UnsupportedAttachmentType,
+                "\"unsupported_attachment_type\"",
+            ),
+            (
+                ErrorCode::AttachmentLimitReached,
+                "\"attachment_limit_reached\"",
+            ),
             (ErrorCode::RateLimited, "\"rate_limited\""),
             (ErrorCode::Internal, "\"internal\""),
         ];

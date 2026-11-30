@@ -1,5 +1,6 @@
 mod accounts;
 mod atomic;
+mod attachments;
 pub mod auth;
 pub mod config;
 pub mod documents;
@@ -17,12 +18,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{HeaderValue, Request, StatusCode, header};
+use axum::extract::MatchedPath;
+use axum::http::{HeaderValue, Request, header};
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use shared::api::API_PREFIX;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
@@ -73,10 +74,6 @@ pub fn build_router(state: AppState) -> Router {
         .nest(API_PREFIX, api)
         .fallback(routes::not_found)
         .with_state(state)
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
-        ))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -91,7 +88,7 @@ pub fn build_router(state: AppState) -> Router {
                     tracing::info_span!(
                         "request",
                         method = %request.method(),
-                        path = %request.uri().path(),
+                        path = request.extensions().get::<MatchedPath>().map_or("<unmatched>", MatchedPath::as_str),
                     )
                 })
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),

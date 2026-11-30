@@ -46,6 +46,9 @@ impl NetError {
                 ErrorCode::Forbidden => Key::Forbidden,
                 ErrorCode::Conflict => Key::Conflict,
                 ErrorCode::BadRequest => Key::BadRequest,
+                ErrorCode::PayloadTooLarge => Key::PayloadTooLarge,
+                ErrorCode::UnsupportedAttachmentType => Key::UnsupportedAttachmentType,
+                ErrorCode::AttachmentLimitReached => Key::AttachmentLimitReached,
                 ErrorCode::RateLimited => Key::RateLimited,
                 ErrorCode::Internal => Key::ServerError,
             },
@@ -355,7 +358,7 @@ async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, NetErro
         },
         StatusCode::FORBIDDEN => ErrorCode::Forbidden,
         StatusCode::CONFLICT => ErrorCode::Conflict,
-        StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::BadRequest,
+        StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::PayloadTooLarge,
         StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => return Err(NetError::Timeout),
         _ => match error {
@@ -736,6 +739,23 @@ mod tests {
     use crate::i18n::Key;
     use crate::net::NetError;
     use shared::ErrorCode;
+
+    #[test]
+    fn attachment_errors_have_distinct_keys() {
+        for (code, key) in [
+            (ErrorCode::PayloadTooLarge, Key::PayloadTooLarge),
+            (
+                ErrorCode::UnsupportedAttachmentType,
+                Key::UnsupportedAttachmentType,
+            ),
+            (
+                ErrorCode::AttachmentLimitReached,
+                Key::AttachmentLimitReached,
+            ),
+        ] {
+            assert_eq!(NetError::Api(code).key(), key);
+        }
+    }
 
     #[test]
     fn forbidden_and_conflict_keep_the_session() {

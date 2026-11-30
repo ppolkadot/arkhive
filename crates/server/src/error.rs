@@ -31,6 +31,10 @@ pub enum AppError {
     Conflict(String),
     #[error("request body too large")]
     PayloadTooLarge,
+    #[error("unsupported attachment type")]
+    UnsupportedAttachmentType,
+    #[error("attachment limit reached")]
+    AttachmentLimitReached,
     #[error("not found")]
     NotFound,
     #[error("bad request: {0}")]
@@ -77,8 +81,18 @@ impl AppError {
             }
             AppError::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                ErrorCode::BadRequest,
+                ErrorCode::PayloadTooLarge,
                 "Request body too large".to_owned(),
+            ),
+            AppError::UnsupportedAttachmentType => (
+                StatusCode::BAD_REQUEST,
+                ErrorCode::UnsupportedAttachmentType,
+                "Unsupported attachment type".to_owned(),
+            ),
+            AppError::AttachmentLimitReached => (
+                StatusCode::BAD_REQUEST,
+                ErrorCode::AttachmentLimitReached,
+                "Attachment limit reached".to_owned(),
             ),
             AppError::NotFound => (
                 StatusCode::NOT_FOUND,
