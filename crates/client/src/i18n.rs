@@ -75,7 +75,7 @@ translations! {
     Files => "Attachments", "Anexos";
     SupportedFiles => "Supported files", "Arquivos aceitos";
     EmptyFiles => "No attachments.", "Sem anexos.";
-    PublicAttachments => "Visitors can download files from public documents.", "Visitantes podem baixar os anexos de documentos públicos.";
+    PublicAttachments => "Guest accounts can download files from public documents.", "Visitantes podem baixar os anexos de documentos públicos.";
     SaveAttachment => "Save as", "Salvar como";
     DeleteAttachment => "Delete", "Excluir";
     ConfirmDeleteAttachment => "Confirm deletion", "Confirmar exclusão";

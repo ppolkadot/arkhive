@@ -1,6 +1,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use axum::body::Body;
 use axum::extract::{Multipart, State, multipart::MultipartRejection};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
@@ -10,12 +11,12 @@ use chrono::Utc;
 use shared::api::{
     DOCUMENTS, FILES, MAX_DEPARTMENT_NAME, MAX_DOCUMENT_TITLE, MAX_TAG_LEN, MAX_TAGS,
 };
-use shared::{
-    AttachmentInfo, Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role, parse_iso_date,
-};
+use shared::{AttachmentInfo, Document, DocumentDraft, DocumentMeta, DocumentUpdate, Role};
 use std::sync::{Arc, RwLock};
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
+use tokio_util::io::ReaderStream;
 
 use crate::auth::{AuthUser, StaffUser};
 use crate::error::AppError;
@@ -212,9 +213,11 @@ async fn upload_file(
         .write(move |store| {
             require_current_staff(&state.users, &actor)?;
             store.require_attachment_parent(Role::Staff, &id)?;
-            attachments::store(&store.dir, &id, &name, &bytes, || {
+            let file = attachments::store(&store.dir, &id, &name, &bytes, || {
                 require_current_staff(&state.users, &actor)
-            })
+            })?;
+            tracing::info!(target: "audit", actor = %actor.username, doc = %id, action = "upload");
+            Ok(file)
         })
         .await?;
     Ok((StatusCode::CREATED, Json(file)))
@@ -226,27 +229,30 @@ async fn download_file(
     ApiPath((id, name)): ApiPath<(String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
     state.documents.require_attachment_parent(actor.role, &id)?;
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""));
     let actor_id = actor.username;
-    let bytes = tokio::task::spawn_blocking(move || {
-        let bytes = attachments::download(&state.documents.dir, &id, &name)?;
+    let checked = name.clone();
+    let (path, len) = tokio::task::spawn_blocking(move || {
+        let found = attachments::download(&state.documents.dir, &id, &checked)?;
         tracing::info!(target: "access", actor = %actor_id, doc = %id, action = "download");
-        Ok::<_, AppError>(bytes)
+        Ok::<_, AppError>(found)
     })
     .await
     .map_err(|error| AppError::internal(format!("attachment task failed: {error}")))??;
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .map_err(|_| AppError::NotFound)?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| AppError::internal(format!("cannot open attachment: {error}")))?;
+    let body = Body::from_stream(ReaderStream::new(file.take(len)));
     let headers = [
-        (
-            header::CONTENT_DISPOSITION,
-            disposition.map_err(|_| AppError::NotFound)?,
-        ),
+        (header::CONTENT_DISPOSITION, disposition),
         (
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         ),
-        (header::CONTENT_LENGTH, HeaderValue::from(bytes.len())),
+        (header::CONTENT_LENGTH, HeaderValue::from(len)),
     ];
-    Ok((headers, bytes))
+    Ok((headers, body))
 }
 
 async fn delete_file(
@@ -259,7 +265,9 @@ async fn delete_file(
         .write(move |store| {
             require_current_staff(&state.users, &actor)?;
             store.require_attachment_parent(Role::Staff, &id)?;
-            attachments::delete(&store.dir, &id, &name)
+            attachments::delete(&store.dir, &id, &name)?;
+            tracing::info!(target: "audit", actor = %actor.username, doc = %id, action = "delete");
+            Ok(())
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -316,13 +324,6 @@ fn validate(mut draft: DocumentDraft) -> Result<DocumentDraft, AppError> {
     text(&mut draft.department, MAX_DEPARTMENT_NAME, "department")?;
     if draft.tags.len() > MAX_TAGS {
         return Err(AppError::bad_request("Too many tags"));
-    }
-    if draft
-        .review_due
-        .flatten()
-        .is_some_and(|date| parse_iso_date(&date.to_string()).is_none())
-    {
-        return Err(AppError::bad_request("review_due must use YYYY-MM-DD"));
     }
     for tag in &mut draft.tags {
         text(tag, MAX_TAG_LEN, "tag")?;

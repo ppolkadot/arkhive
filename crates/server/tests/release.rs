@@ -945,7 +945,7 @@ async fn attachment_upload_validates_types_parts_and_limits() {
     for path in [
         "/documents/missing/files",
         "/documents/bad%2Fid/files",
-        "/documents/../files",
+        "/documents/%2E%2E/files",
     ] {
         assert_eq!(
             upload(&server, path, Some(&staff), &[("file.txt", b"file")])
@@ -1035,6 +1035,18 @@ async fn attachment_read_requires_parent_access_and_an_exact_name() {
         request(&server, Method::DELETE, file, Some(&staff), &Value::Null)
             .await
             .status(),
+        404
+    );
+    assert_eq!(
+        request(
+            &server,
+            Method::DELETE,
+            "/documents/missing/files/checklist.txt",
+            Some(&staff),
+            &Value::Null
+        )
+        .await
+        .status(),
         404
     );
 }
