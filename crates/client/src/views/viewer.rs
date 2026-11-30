@@ -3,7 +3,7 @@ use eframe::egui::{
     Stroke, TextStyle, Ui, vec2,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use shared::{AccessLevel, AttachmentInfo, Document};
+use shared::{AccessLevel, AttachmentInfo, Document, DocumentMeta};
 
 use crate::i18n::{Key, Lang, date, t};
 use crate::net::NetError;
@@ -138,7 +138,7 @@ fn decor_glyph(ui: &mut Ui, icon: &str, size: f32, color: Color32) {
     );
 }
 
-fn hairline(ui: &mut Ui) {
+pub fn hairline(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(
         rect.x_range(),
@@ -334,7 +334,7 @@ fn header(
                     }
                 });
             }
-            meta_block(ui, lang, document);
+            meta_block(ui, lang, meta);
         });
     action
 }
@@ -371,17 +371,24 @@ fn run_tool(ui: &mut Ui, lang: Lang, tool: Tool, state: &ViewState<'_>) -> Optio
     }
 }
 
-fn meta_block(ui: &mut Ui, lang: Lang, document: &Document) {
-    let meta = &document.meta;
+/// Title and meta lines for a document that is not saved yet, as the editor preview shows it.
+pub fn preview_header(ui: &mut Ui, lang: Lang, meta: &DocumentMeta) {
+    ui.spacing_mut().item_spacing = vec2(theme::space::SM, theme::space::XS);
+    title(ui, &meta.title);
+    meta_block(ui, lang, meta);
+}
+
+fn meta_block(ui: &mut Ui, lang: Lang, meta: &DocumentMeta) {
+    let updated = format!("{} {}", t(lang, Key::Updated), date(lang, meta.updated));
+    let line = if meta.department.is_empty() {
+        updated
+    } else {
+        format!("{} \u{b7} {updated}", meta.department)
+    };
     ui.label(
-        RichText::new(format!(
-            "{} \u{b7} {} {}",
-            meta.department,
-            t(lang, Key::Updated),
-            date(lang, meta.updated),
-        ))
-        .size(theme::text::UI)
-        .color(theme::MUTED),
+        RichText::new(line)
+            .size(theme::text::UI)
+            .color(theme::MUTED),
     );
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(theme::space::MD, theme::space::XS);
