@@ -1,6 +1,3 @@
-// Tokens and helpers land ahead of the views that use them.
-#![allow(dead_code)]
-
 use chrono::NaiveDate;
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Id, Margin,

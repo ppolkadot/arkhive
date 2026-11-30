@@ -186,6 +186,8 @@ pub struct App {
     user: Option<User>,
     account: Option<accounts::Dialog>,
     editor: Option<editor::Dialog>,
+    /// Widget to focus again once the editor closes.
+    editor_opener: Option<egui::Id>,
     print_dir: Option<tempfile::TempDir>,
     attachment_dialog: dialog::Dialog,
     password_warning_dismissed: bool,
@@ -282,6 +284,7 @@ impl App {
             user: None,
             account: None,
             editor: None,
+            editor_opener: None,
             print_dir: None,
             attachment_dialog: dialog::Dialog::default(),
             password_warning_dismissed: false,
@@ -1275,7 +1278,7 @@ impl eframe::App for App {
         if let Some(action) = self
             .editor
             .as_mut()
-            .and_then(|editor| editor.show(ui.ctx(), lang, connected))
+            .and_then(|editor| editor.show(ui.ctx(), lang, connected, &self.archive.departments))
         {
             match action {
                 editor::Action::Close => self.editor = None,
@@ -1291,6 +1294,13 @@ impl eframe::App for App {
                     self.send(Command::SaveDocument(save));
                 }
             }
+        }
+        if let Some(editor) = &self.editor {
+            self.editor_opener = editor.opener();
+        } else if let Some(opener) = self.editor_opener.take()
+            && self.user.is_some()
+        {
+            ui.ctx().memory_mut(|memory| memory.request_focus(opener));
         }
         if self.user.is_some() {
             self.toast(ui, lang, toast_corner);
