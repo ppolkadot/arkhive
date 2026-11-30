@@ -1,10 +1,12 @@
-use eframe::egui::{self, Frame, Margin, RichText, ScrollArea, Ui};
+use eframe::egui::{self, Frame, RichText, ScrollArea, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use shared::{AccessLevel, AttachmentInfo, Document};
 
 use crate::i18n::{Key, Lang, date, t};
 use crate::views::{Load, search};
 use crate::{icons, theme};
+
+const READING_WIDTH: f32 = 760.0;
 
 pub enum Action {
     None,
@@ -25,7 +27,6 @@ pub struct ViewState<'a> {
     pub staff: bool,
     pub attachments: &'a Load<Vec<AttachmentInfo>>,
     pub busy: bool,
-    pub transferring: bool,
     pub confirm_delete: &'a mut Option<String>,
 }
 
@@ -47,14 +48,13 @@ pub fn show(
             }
             Load::Loading => {
                 ui.centered_and_justified(|ui| {
-                    ui.add(egui::Spinner::new().size(20.0).color(theme::ACCENT))
-                        .on_hover_text(t(lang, Key::Loading));
+                    theme::spinner(ui, theme::ICON_LG).on_hover_text(t(lang, Key::Loading));
                 });
                 Action::None
             }
             Load::Failed(error) => {
                 Frame::new()
-                    .inner_margin(Margin::same(24))
+                    .inner_margin(theme::pad_all(theme::space::XL))
                     .show(ui, |ui| {
                         ui.label(RichText::new(t(lang, error.key())).color(theme::ERROR));
                         if ui.button(t(lang, Key::Retry)).clicked() {
@@ -71,60 +71,53 @@ pub fn show(
                     .id_salt(("document-body", state.version))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
-                            ui.set_max_width(ui.available_width().min(760.0));
-                            ui.horizontal_wrapped(|ui| {
-                                let pin = ui
-                                    .add(search::pin_button(state.pinned))
-                                    .on_hover_text(search::pin_label(lang, state.pinned));
-                                pin.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        true,
-                                        search::pin_label(lang, state.pinned),
-                                    )
-                                });
-                                if pin.clicked() {
-                                    action = Action::Pin;
-                                }
-                                if state.staff
-                                    && ui
-                                        .add(icons::action(icons::EDIT, t(lang, Key::EditDocument)))
-                                        .clicked()
-                                {
-                                    action = Action::Edit;
-                                }
-                                if state.staff
-                                    && ui
-                                        .add_enabled(
-                                            !state.busy,
-                                            egui::Button::new(t(lang, Key::Attach)),
+                        Frame::new()
+                            .inner_margin(theme::pad_all(theme::space::XL))
+                            .show(ui, |ui| {
+                                ui.set_max_width(ui.available_width().min(READING_WIDTH));
+                                ui.horizontal_wrapped(|ui| {
+                                    if search::pin_button(ui, lang, state.pinned).clicked() {
+                                        action = Action::Pin;
+                                    }
+                                    if state.staff
+                                        && icons::action_button(
+                                            ui,
+                                            icons::EDIT,
+                                            t(lang, Key::EditDocument),
+                                            true,
                                         )
                                         .clicked()
+                                    {
+                                        action = Action::Edit;
+                                    }
+                                    if state.staff
+                                        && ui
+                                            .add_enabled(
+                                                !state.busy,
+                                                egui::Button::new(t(lang, Key::Attach)),
+                                            )
+                                            .clicked()
+                                    {
+                                        action = Action::Attach;
+                                    }
+                                    if ui.button(t(lang, Key::Print)).clicked() {
+                                        action = Action::Print;
+                                    }
+                                    if ui.button(t(lang, Key::CopyReference)).clicked() {
+                                        action = Action::CopyReference;
+                                    }
+                                });
+                                header(ui, lang, document);
+                                ui.add_space(theme::space::MD);
+                                ui.separator();
+                                ui.add_space(theme::space::MD);
+                                CommonMarkViewer::new().show(ui, cache, &document.body);
+                                if let Some(selected) =
+                                    attachment_list(ui, lang, document.meta.access, &mut state)
                                 {
-                                    action = Action::Attach;
-                                }
-                                if ui.button(t(lang, Key::Print)).clicked() {
-                                    action = Action::Print;
-                                }
-                                if ui.button(t(lang, Key::CopyReference)).clicked() {
-                                    action = Action::CopyReference;
-                                }
-                                if state.transferring {
-                                    ui.spinner().on_hover_text(t(lang, Key::Loading));
+                                    action = selected;
                                 }
                             });
-                            header(ui, lang, document);
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-                            CommonMarkViewer::new().show(ui, cache, &document.body);
-                            if let Some(selected) =
-                                attachment_list(ui, lang, document.meta.access, &mut state)
-                            {
-                                action = selected;
-                            }
-                        });
                     });
                 action
             }
@@ -134,7 +127,7 @@ pub fn show(
 
 fn header(ui: &mut Ui, lang: Lang, document: &Document) {
     let meta = &document.meta;
-    ui.heading(RichText::new(&meta.title).font(theme::medium(28.0)));
+    ui.heading(RichText::new(&meta.title).font(theme::medium(theme::text::TITLE)));
     ui.label(
         RichText::new(format!(
             "{} · {} {}",
@@ -142,14 +135,14 @@ fn header(ui: &mut Ui, lang: Lang, document: &Document) {
             t(lang, Key::Updated),
             date(lang, meta.updated),
         ))
-        .size(13.0)
+        .size(theme::text::UI)
         .color(theme::MUTED),
     );
     if let Some(due) = meta.review_due {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{} {}", t(lang, Key::ReviewDate), date(lang, due)))
-                    .size(13.0)
+                    .size(theme::text::UI)
                     .color(theme::MUTED),
             );
             if meta.is_overdue(chrono::Local::now().date_naive()) {
@@ -175,16 +168,16 @@ fn attachment_list(
     access: AccessLevel,
     state: &mut ViewState<'_>,
 ) -> Option<Action> {
-    ui.add_space(16.0);
+    ui.add_space(theme::space::LG);
     ui.separator();
-    ui.add_space(8.0);
+    ui.add_space(theme::space::SM);
     ui.heading(t(lang, Key::Files));
     if state.staff && access == AccessLevel::Public {
         ui.colored_label(theme::MUTED, t(lang, Key::PublicAttachments));
     }
     match state.attachments {
         Load::Empty | Load::Loading => {
-            ui.spinner().on_hover_text(t(lang, Key::Loading));
+            theme::spinner(ui, theme::ICON_SM).on_hover_text(t(lang, Key::Loading));
         }
         Load::Failed(error) => {
             ui.colored_label(theme::ERROR, t(lang, error.key()));

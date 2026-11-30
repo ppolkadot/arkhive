@@ -17,14 +17,16 @@ use crate::net::{
     Worker,
 };
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
-use crate::theme;
 use crate::views::status::Connection;
-use crate::views::{Load, accounts, editor, login, search, status, viewer};
+use crate::views::{Load, accounts, editor, login, search, status, toast, viewer};
+use crate::{icons, theme};
 
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PINS: usize = 128;
 const NOTICE_TIME: Duration = Duration::from_secs(4);
+const TOAST_FADE_IN: f32 = 0.18;
+const TOAST_FADE_OUT: f32 = 0.12;
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
@@ -67,11 +69,23 @@ struct Notice {
 
 impl Notice {
     fn new(key: Key, error: bool) -> Self {
+        Self::at(key, error, Instant::now())
+    }
+
+    fn at(key: Key, error: bool, now: Instant) -> Self {
         Self {
             key,
             error,
-            expires: (!error).then(|| Instant::now() + NOTICE_TIME),
+            expires: (!error).then(|| now + NOTICE_TIME),
         }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|expires| expires > now)
+    }
+
+    fn dismiss(&mut self, now: Instant) {
+        self.expires = Some(now);
     }
 }
 
@@ -94,6 +108,8 @@ struct Archive {
     attachments: Load<Vec<AttachmentInfo>>,
     attachments_seq: Sequence,
     attachment_transfer: Option<String>,
+    transfer_label: Option<(Key, String)>,
+    results_since: Option<Instant>,
     confirm_delete: Option<String>,
 }
 
@@ -118,12 +134,26 @@ impl Default for Archive {
             attachments: Load::Empty,
             attachments_seq: Sequence::default(),
             attachment_transfer: None,
+            transfer_label: None,
+            results_since: None,
             confirm_delete: None,
         }
     }
 }
 
 impl Archive {
+    /// Marks a results request as running. Rows already on screen stay until the reply arrives.
+    fn begin_refresh(&mut self, now: Instant) {
+        if !matches!(self.results, Load::Ready(_)) {
+            self.results = Load::Loading;
+        }
+        self.results_since.get_or_insert(now);
+    }
+
+    fn refreshing(&self) -> bool {
+        self.results_since.is_some()
+    }
+
     fn showing_document(&self, id: &str) -> bool {
         matches!(&self.document, Load::Ready(document) if document.meta.id == id)
     }
@@ -259,6 +289,7 @@ impl App {
         if matches!(command, Command::Accounts(AccountsCommand::Change(_))) {
             self.archive.reload_pending = false;
             self.archive.attachment_transfer = None;
+            self.archive.transfer_label = None;
             self.archive.attachments = Load::Empty;
             self.archive.attachments_seq.advance();
             self.attachment_dialog.invalidate();
@@ -360,6 +391,7 @@ impl App {
                 if self.user.is_some() && self.archive.result_seq.accepts(seq) =>
             {
                 self.observe(result.as_ref().map_err(|error| *error));
+                self.archive.results_since = None;
                 self.archive.results = match result {
                     Ok(mut rows) => {
                         if self.archive.query.trim().is_empty() {
@@ -519,6 +551,7 @@ impl App {
                 if self.archive.attachment_transfer.as_deref() == Some(id.as_str()) =>
             {
                 self.archive.attachment_transfer = None;
+                self.archive.transfer_label = None;
                 if self.archive.showing_document(&id) {
                     self.observe(result);
                     self.archive.reload_message = Some(match result {
@@ -584,7 +617,7 @@ impl App {
             }
         };
         if self.send(command) {
-            self.archive.results = Load::Loading;
+            self.archive.begin_refresh(Instant::now());
             self.connecting_if_offline();
         }
     }
@@ -594,7 +627,7 @@ impl App {
         self.archive.reselect = None;
         self.archive.scroll_to = Some(0);
         self.archive.result_seq.advance();
-        self.archive.results = Load::Loading;
+        self.archive.begin_refresh(now);
         if self.archive.query.trim().is_empty() {
             self.fetch_results();
         } else {
@@ -689,8 +722,22 @@ impl App {
     }
 
     fn start_transfer(&mut self, id: String, command: Command) {
-        if self.archive.attachment_transfer.is_none() && self.send(command) {
+        if self.archive.attachment_transfer.is_some() {
+            return;
+        }
+        let file_name = |path: &std::path::Path| {
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        };
+        let label = match &command {
+            Command::UploadAttachment { path, .. } => Some((Key::UploadingFile, file_name(path))),
+            Command::DownloadAttachment { name, .. } => Some((Key::SavingFile, name.clone())),
+            Command::DeleteAttachment { name, .. } => Some((Key::DeletingFile, name.clone())),
+            _ => None,
+        };
+        if self.send(command) {
             self.archive.attachment_transfer = Some(id);
+            self.archive.transfer_label = label;
         }
     }
 
@@ -732,7 +779,7 @@ impl App {
         self.focus_search |= focus_search;
         if let Some(key) = key {
             let count = match &self.archive.results {
-                Load::Ready(rows) => rows.len(),
+                Load::Ready(rows) if !self.archive.refreshing() => rows.len(),
                 _ => 0,
             };
             match self
@@ -769,24 +816,73 @@ impl App {
         }
     }
 
-    fn notice(&mut self, ui: &Ui) -> Option<(Key, bool, f32)> {
-        let now = Instant::now();
-        let active = self.archive.reload_message.as_ref().is_some_and(|notice| {
-            notice.expires.is_none_or(|expires| {
-                if expires > now {
-                    ui.ctx().request_repaint_after(expires - now);
-                }
-                expires > now
-            })
-        });
-        let opacity = theme::animated(ui, egui::Id::unique("archive-notice"), active);
-        if !active && opacity == 0.0 {
-            self.archive.reload_message = None;
+    fn busy_text(&self, lang: Lang) -> Option<String> {
+        if self.archive.attachment_transfer.is_some()
+            && let Some((key, name)) = &self.archive.transfer_label
+        {
+            Some(format!("{} {name}", t(lang, *key)))
+        } else if self.attachment_dialog.busy() {
+            Some(t(lang, Key::WaitingForDialog).to_owned())
+        } else {
+            None
         }
-        self.archive
+    }
+
+    /// Shows the one toast: work in progress first, then the latest notice.
+    fn toast(&mut self, ui: &Ui, lang: Lang, corner: egui::Pos2) {
+        let now = Instant::now();
+        let busy = self.busy_text(lang);
+        let notice_active = self
+            .archive
             .reload_message
             .as_ref()
-            .map(|notice| (notice.key, notice.error, opacity))
+            .is_some_and(|notice| notice.active(now));
+        if let Some(expires) = self
+            .archive
+            .reload_message
+            .as_ref()
+            .and_then(|notice| notice.expires)
+            && expires > now
+        {
+            ui.ctx().request_repaint_after(expires - now);
+        }
+        let modal_open = !self.shortcuts_available();
+        let wanted = busy.is_some() || notice_active;
+        let opacity = theme::animated_for(
+            ui,
+            egui::Id::unique("archive-notice"),
+            wanted && !modal_open,
+            TOAST_FADE_IN,
+            TOAST_FADE_OUT,
+        );
+        if !wanted && opacity == 0.0 {
+            self.archive.reload_message = None;
+        }
+        if opacity == 0.0 {
+            return;
+        }
+        let (kind, text) = match (&busy, &self.archive.reload_message) {
+            (Some(text), _) => (toast::Kind::Busy, text.clone()),
+            (None, Some(notice)) => (
+                if notice.error {
+                    toast::Kind::Error
+                } else {
+                    toast::Kind::Info
+                },
+                t(lang, notice.key).to_owned(),
+            ),
+            (None, None) => return,
+        };
+        let toast = toast::Toast {
+            kind,
+            text: &text,
+            opacity,
+        };
+        if toast::show(ui.ctx(), lang, corner, toast)
+            && let Some(notice) = &mut self.archive.reload_message
+        {
+            notice.dismiss(now);
+        }
     }
 
     fn archive_ui(&mut self, ui: &mut Ui, lang: Lang, frame: &eframe::Frame) {
@@ -794,7 +890,6 @@ impl App {
             .user
             .as_ref()
             .is_some_and(|user| user.info.role == shared::Role::Staff);
-        let reload_message = self.notice(ui);
         let bar = search::bar(
             ui,
             lang,
@@ -805,7 +900,6 @@ impl App {
                 department: &mut self.archive.department,
                 staff,
                 reload_pending: self.archive.reload_pending,
-                reload_message,
             },
         );
         if bar.new_document && self.editor.is_none() && self.account.is_none() {
@@ -827,19 +921,23 @@ impl App {
                 ui.ctx().request_repaint_after(remaining);
             }
         }
-        let scroll_to = if matches!(self.archive.results, Load::Ready(_)) {
-            self.archive.scroll_to.take()
-        } else {
-            None
-        };
+        let scroll_to =
+            if matches!(self.archive.results, Load::Ready(_)) && !self.archive.refreshing() {
+                self.archive.scroll_to.take()
+            } else {
+                None
+            };
         let actions = search::results(
             ui,
             lang,
-            &self.archive.results,
-            self.archive.query.trim().is_empty(),
-            self.archive.selection.index(),
-            scroll_to,
-            self.pins(),
+            search::Results {
+                load: &self.archive.results,
+                recent: self.archive.query.trim().is_empty(),
+                selected: self.archive.selection.index(),
+                scroll_to,
+                pins: self.pins(),
+                waiting: self.archive.results_since.map(|since| since.elapsed()),
+            },
         );
         if let Some(index) = actions.selected {
             self.open_row(index);
@@ -868,7 +966,6 @@ impl App {
                 staff,
                 attachments: &self.archive.attachments,
                 busy: self.archive.attachment_transfer.is_some() || self.attachment_dialog.busy(),
-                transferring: self.archive.attachment_transfer.is_some(),
                 confirm_delete: &mut self.archive.confirm_delete,
             },
         );
@@ -958,7 +1055,7 @@ impl App {
                 (key, path)
             })
         };
-        let allow_guest_button = self.allow_guest_button
+        let guest_available = self.allow_guest_button
             && self
                 .guest_availability
                 .as_ref()
@@ -973,7 +1070,8 @@ impl App {
                 error,
                 pending: self.login_pending,
                 enabled: self.worker.is_some(),
-                allow_guest_button,
+                allow_guest_button: self.allow_guest_button,
+                guest_available,
                 focus: std::mem::take(&mut self.focus_login),
                 icon: self.icon.as_ref(),
             },
@@ -1027,6 +1125,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        theme::track_input(ui.ctx());
         let status = status::show(
             ui,
             &mut self.preferences.lang,
@@ -1034,6 +1133,11 @@ impl eframe::App for App {
             self.connection,
             self.verified,
             self.user.as_ref(),
+        );
+        let free = ui.available_rect_before_wrap();
+        let toast_corner = egui::pos2(
+            free.right() - theme::space::LG,
+            free.bottom() - theme::space::LG,
         );
         if status.logout && self.editor.is_none() && self.send(Command::Logout) {
             self.end_session(None);
@@ -1043,7 +1147,7 @@ impl eframe::App for App {
             should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed);
         let warning_opacity = theme::animated(ui, egui::Id::unique("default-password"), warning);
         if self.user.is_none() {
-            theme::animated(ui, egui::Id::unique("archive-notice"), false);
+            theme::animated_for(ui, egui::Id::unique("archive-notice"), false, 0.0, 0.0);
         }
         if let Some(user) = &self.user {
             if self.account.is_none() && self.editor.is_none() {
@@ -1054,17 +1158,45 @@ impl eframe::App for App {
                 }
             }
             if warning_opacity > 0.0 {
+                let mut manage = false;
                 egui::Panel::top("default-password")
                     .resizable(false)
+                    .frame(
+                        Frame::new()
+                            .fill(theme::ERROR_BG)
+                            .inner_margin(theme::pad(theme::space::LG, theme::space::SM)),
+                    )
                     .show(ui, |ui| {
                         ui.multiply_opacity(warning_opacity);
                         ui.horizontal(|ui| {
+                            ui.label(icons::glyph(icons::WARNING, theme::ICON_MD, theme::WARNING));
                             ui.label(t(lang, Key::DefaultPassword));
-                            if ui.small_button(t(lang, Key::Dismiss)).clicked() {
-                                self.password_warning_dismissed = true;
-                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let size = egui::vec2(0.0, theme::CONTROL);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(t(lang, Key::Dismiss)).min_size(size),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.password_warning_dismissed = true;
+                                    }
+                                    manage = ui
+                                        .add(egui::Button::new(t(lang, Key::Users)).min_size(size))
+                                        .clicked();
+                                },
+                            );
                         });
                     });
+                if manage
+                    && self.account.is_none()
+                    && self.editor.is_none()
+                    && self.send(Command::Accounts(AccountsCommand::List))
+                {
+                    self.account = Some(accounts::Dialog::users());
+                }
             }
             self.archive_ui(ui, lang, frame);
             if let Some(action) = self
@@ -1107,6 +1239,9 @@ impl eframe::App for App {
                     self.send(Command::SaveDocument(save));
                 }
             }
+        }
+        if self.user.is_some() {
+            self.toast(ui, lang, toast_corner);
         }
     }
 
@@ -1272,5 +1407,62 @@ mod tests {
             storage.get_string(PREFERENCES).as_deref(),
             Some("(lang:Pt,reduce_motion:false)")
         );
+    }
+
+    fn sample_row(title: &str) -> ResultRow {
+        let meta = serde_json::from_value(serde_json::json!({
+            "id": title.to_lowercase(),
+            "title": title,
+            "department": "Operations",
+            "tags": [],
+            "access": "public",
+            "updated": "2026-02-02"
+        }))
+        .unwrap();
+        ResultRow {
+            meta,
+            snippet: None,
+        }
+    }
+
+    #[test]
+    fn info_notices_expire_after_four_seconds_and_errors_stay_until_dismissed() {
+        let start = Instant::now();
+        let info = Notice::at(Key::DocumentSaved, false, start);
+        assert!(info.active(start));
+        assert!(info.active(start + Duration::from_millis(3900)));
+        assert!(!info.active(start + Duration::from_millis(4100)));
+
+        let mut error = Notice::at(Key::ServerError, true, start);
+        assert!(error.expires.is_none());
+        assert!(error.active(start + Duration::from_secs(3600)));
+        error.dismiss(start + Duration::from_secs(10));
+        assert!(error.active(start + Duration::from_secs(9)));
+        assert!(!error.active(start + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_rows_and_a_cold_load_does_not() {
+        let now = Instant::now();
+        let mut archive = Archive {
+            results: Load::Ready(vec![sample_row("Opening"), sample_row("Closing")]),
+            ..Archive::default()
+        };
+        archive.begin_refresh(now);
+        assert!(archive.refreshing());
+        assert!(matches!(&archive.results, Load::Ready(rows) if rows.len() == 2));
+
+        archive.begin_refresh(now + Duration::from_secs(1));
+        assert_eq!(archive.results_since, Some(now));
+
+        let mut cold = Archive::default();
+        cold.begin_refresh(now);
+        assert!(matches!(cold.results, Load::Loading));
+        let mut failed = Archive {
+            results: Load::Failed(NetError::Timeout),
+            ..Archive::default()
+        };
+        failed.begin_refresh(now);
+        assert!(matches!(failed.results, Load::Loading));
     }
 }
