@@ -1,9 +1,11 @@
-use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Ui};
+use eframe::egui::{self, Align, Frame, Layout, RichText, Ui};
 use shared::Role;
 
 use crate::i18n::{Key, Lang, account_name, t};
 use crate::net::User;
 use crate::{icons, theme};
+
+const NAME_WIDTH: f32 = 128.0;
 
 #[derive(Clone, Copy, Default)]
 pub enum Connection {
@@ -33,7 +35,7 @@ pub fn show(
         .frame(
             Frame::new()
                 .fill(theme::ELEVATED)
-                .inner_margin(Margin::symmetric(16, 7)),
+                .inner_margin(theme::pad(theme::space::LG, theme::space::XS)),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -43,10 +45,18 @@ pub fn show(
                     Connection::Connecting => (Key::Connecting, theme::ACCENT),
                     Connection::Online => (Key::Online, theme::ACCENT),
                 };
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.0, color);
-                ui.label(RichText::new(t(*lang, key)).size(12.0).color(theme::MUTED));
-                ui.add_space(4.0);
+                let (dot, _) = ui.allocate_exact_size(
+                    egui::vec2(theme::space::SM, theme::space::SM),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .circle_filled(dot.center(), theme::space::XS, color);
+                ui.label(
+                    RichText::new(t(*lang, key))
+                        .size(theme::text::META)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(theme::space::XS);
                 let (key, color) = if verified {
                     (Key::Verified, theme::ACCENT)
                 } else {
@@ -55,7 +65,7 @@ pub fn show(
                 if verified {
                     theme::chip(
                         ui,
-                        icons::label(icons::TLS, t(*lang, key), 11.0, color),
+                        icons::label(icons::TLS, t(*lang, key), theme::text::META, color),
                         color,
                     );
                 } else {
@@ -63,7 +73,7 @@ pub fn show(
                 }
 
                 if let Some(user) = user {
-                    ui.add_space(4.0);
+                    ui.add_space(theme::space::XS);
                     let role = match user.info.role {
                         Role::Guest => Key::Guest,
                         Role::Staff => Key::Staff,
@@ -77,28 +87,30 @@ pub fn show(
                         &info.display_name
                     };
                     if info.username != "guest" && !info.managed_by_env {
-                        let profile = ui
-                            .add_sized([110.0, 20.0], icons::action(icons::USER, name).truncate());
+                        let profile = ui.add_sized(
+                            [NAME_WIDTH, theme::CONTROL],
+                            icons::action(icons::USER, name).truncate(),
+                        );
                         actions.profile = profile.on_hover_text(t(*lang, Key::Profile)).clicked();
                     } else if name != role {
                         ui.add_sized(
-                            [108.0, 20.0],
-                            egui::Label::new(RichText::new(name).size(12.0)).truncate(),
+                            [NAME_WIDTH, theme::CONTROL],
+                            egui::Label::new(RichText::new(name).size(theme::text::META))
+                                .truncate(),
                         )
                         .on_hover_text(name);
                     }
                     if info.admin {
-                        actions.admin = ui
-                            .add(icons::action(icons::ADMIN, t(*lang, Key::Admin)))
-                            .on_hover_text(t(*lang, Key::Users))
-                            .clicked();
+                        actions.admin =
+                            icons::action_button(ui, icons::ADMIN, t(*lang, Key::Admin), true)
+                                .on_hover_text(t(*lang, Key::Users))
+                                .clicked();
                     }
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     actions.logout = user.is_some()
-                        && ui
-                            .add(icons::action(icons::SIGN_OUT, t(*lang, Key::SignOut)))
+                        && icons::action_button(ui, icons::SIGN_OUT, t(*lang, Key::SignOut), true)
                             .clicked();
                     let language = t(
                         *lang,
@@ -110,7 +122,7 @@ pub fn show(
                     );
                     let current = *lang;
                     ui.menu_button(
-                        icons::label(icons::LANGUAGE, language, 13.0, theme::TEXT),
+                        icons::label(icons::LANGUAGE, language, theme::text::UI, theme::TEXT),
                         |ui| {
                             ui.selectable_value(lang, Lang::En, t(current, Key::EnglishName));
                             ui.selectable_value(lang, Lang::Pt, t(current, Key::PortugueseName));

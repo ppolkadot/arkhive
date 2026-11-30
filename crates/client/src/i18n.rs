@@ -79,6 +79,10 @@ translations! {
     SaveAttachment => "Save as", "Salvar como";
     DeleteAttachment => "Delete", "Excluir";
     ConfirmDeleteAttachment => "Confirm deletion", "Confirmar exclusão";
+    UploadingFile => "Uploading", "Enviando";
+    SavingFile => "Saving", "Salvando";
+    DeletingFile => "Deleting", "Excluindo";
+    WaitingForDialog => "Waiting for file dialog", "Aguardando a janela de arquivos";
     AttachmentUploaded => "File attached.", "Arquivo anexado.";
     AttachmentSaved => "File saved.", "Arquivo salvo.";
     AttachmentDeleted => "Attachment deleted.", "Anexo excluído.";

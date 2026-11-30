@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use eframe::egui::{
-    self, Button, Context, Frame, Id, Key as EguiKey, Margin, RichText, Stroke, TextEdit,
-    TextureHandle, Ui,
+    self, Button, Context, Frame, Id, Key as EguiKey, RichText, Stroke, TextEdit, TextureHandle, Ui,
 };
 
 use crate::i18n::{Key, Lang, t};
@@ -13,6 +12,9 @@ pub enum Submit {
     SignIn,
     Guest,
 }
+
+const CARD_WIDTH: f32 = 328.0;
+const LOGO: f32 = 40.0;
 
 fn server_id() -> Id {
     Id::unique("login-server")
@@ -41,6 +43,8 @@ pub struct View<'a> {
     pub pending: bool,
     pub enabled: bool,
     pub allow_guest_button: bool,
+    /// The guest button is allowed by config but the server may refuse it.
+    pub guest_available: bool,
     pub focus: bool,
     pub icon: Option<&'a TextureHandle>,
 }
@@ -64,18 +68,21 @@ pub fn show(ctx: &Context, lang: Lang, view: View<'_>) -> Option<Submit> {
             Frame::new()
                 .fill(theme::ELEVATED)
                 .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(8)
-                .inner_margin(Margin::same(24))
+                .corner_radius(theme::radius::CARD)
+                .inner_margin(theme::pad_all(theme::space::XL))
                 .show(ui, |ui| {
-                    ui.set_width(328.0);
+                    ui.set_width(CARD_WIDTH);
                     ui.horizontal(|ui| {
                         if let Some(icon) = view.icon {
-                            ui.image((icon.id(), egui::vec2(40.0, 40.0)));
-                            ui.add_space(4.0);
+                            ui.image((icon.id(), egui::vec2(LOGO, LOGO)));
+                            ui.add_space(theme::space::XS);
                         }
-                        ui.label(RichText::new(t(lang, Key::AppName)).font(theme::medium(29.0)));
+                        ui.label(
+                            RichText::new(t(lang, Key::AppName))
+                                .font(theme::medium(theme::text::TITLE)),
+                        );
                     });
-                    ui.add_space(16.0);
+                    ui.add_space(theme::space::LG);
 
                     let action = ui
                         .add_enabled_ui(!view.pending, |ui| {
@@ -97,28 +104,33 @@ pub fn show(ctx: &Context, lang: Lang, view: View<'_>) -> Option<Submit> {
                             if view.focus {
                                 username.request_focus();
                             }
-                            ui.add_space(8.0);
+                            ui.add_space(theme::space::SM);
                             let can_sign_in = view.enabled
                                 && !view.username.trim().is_empty()
                                 && !view.password.is_empty();
                             let primary = Button::new(
                                 RichText::new(t(lang, Key::SignIn))
-                                    .font(theme::medium(14.0))
+                                    .font(theme::medium(theme::text::BODY))
                                     .color(theme::BG),
                             )
                             .fill(theme::ACCENT)
                             .stroke(Stroke::new(1.0, theme::ACCENT))
-                            .min_size(egui::vec2(ui.available_width(), 32.0));
+                            .min_size(egui::vec2(ui.available_width(), theme::XXL_CONTROL));
                             let sign_in = ui.add_enabled(can_sign_in, primary).clicked()
                                 || (enter && can_sign_in);
-                            let guest = view.allow_guest_button
-                                && ui
-                                    .add_enabled(
-                                        view.enabled,
-                                        Button::new(t(lang, Key::ContinueAsGuest))
-                                            .min_size(egui::vec2(ui.available_width(), 32.0)),
-                                    )
-                                    .clicked();
+                            let guest_size = egui::vec2(ui.available_width(), theme::XXL_CONTROL);
+                            let guest = if view.guest_available {
+                                ui.add_enabled(
+                                    view.enabled,
+                                    Button::new(t(lang, Key::ContinueAsGuest)).min_size(guest_size),
+                                )
+                                .clicked()
+                            } else {
+                                if view.allow_guest_button {
+                                    ui.allocate_space(guest_size);
+                                }
+                                false
+                            };
                             if sign_in {
                                 Some(Submit::SignIn)
                             } else if guest {
@@ -131,17 +143,21 @@ pub fn show(ctx: &Context, lang: Lang, view: View<'_>) -> Option<Submit> {
 
                     if view.pending {
                         ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(14.0).color(theme::ACCENT));
+                            theme::spinner(ui, theme::ICON_SM);
                             ui.label(RichText::new(t(lang, Key::Connecting)).color(theme::MUTED));
                         });
                     }
                     if let Some((key, path)) = view.error {
-                        ui.label(RichText::new(t(lang, key)).size(13.0).color(theme::ERROR));
+                        ui.label(
+                            RichText::new(t(lang, key))
+                                .size(theme::text::UI)
+                                .color(theme::ERROR),
+                        );
                         if let Some(path) = path {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(path.to_string_lossy())
-                                        .size(11.0)
+                                        .size(theme::text::META)
                                         .color(theme::MUTED),
                                 )
                                 .truncate(),
@@ -159,7 +175,7 @@ pub fn show(ctx: &Context, lang: Lang, view: View<'_>) -> Option<Submit> {
 fn field(ui: &mut Ui, name: &str, value: &mut String, id: Id, password: bool) -> egui::Response {
     let label = ui.label(
         RichText::new(name)
-            .font(theme::medium(12.0))
+            .font(theme::medium(theme::text::META))
             .color(theme::MUTED),
     );
     ui.add(
@@ -167,7 +183,7 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, id: Id, password: bool) ->
             .id(id)
             .password(password)
             .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(8, 5)),
+            .margin(theme::pad(theme::space::SM, theme::space::XS)),
     )
     .labelled_by(label.id)
 }
