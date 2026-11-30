@@ -18,11 +18,13 @@ hex.workspace = true
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 ring.workspace = true
 reqwest.workspace = true
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shared.workspace = true
 sys-locale = "0.3.2"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 webbrowser = "1.2.7"
@@ -35,4 +37,3 @@ winresource = { version = "0.1.34", default-features = false }
 [dev-dependencies]
 certgen.workspace = true
 server = { path = "../server" }
-tempfile.workspace = true
