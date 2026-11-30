@@ -49,6 +49,7 @@ translations! {
     PortugueseName => "Portuguese", "Português";
     Language => "Language and display", "Idioma e exibição";
     ReduceMotion => "Reduce motion", "Reduzir movimento";
+    ReduceMotionHint => "Turns off fades and the spinning indicator", "Desativa transições e o indicador giratório";
     Search => "Search", "Buscar";
     SearchShortcut => "Ctrl+K", "Ctrl+K";
     Recent => "Recent documents", "Documentos recentes";
@@ -92,7 +93,9 @@ translations! {
     AttachmentIo => "Could not read or save the file.", "Não foi possível ler ou salvar o arquivo.";
     PrintFailed => "Could not prepare the print page.", "Não foi possível preparar a página para impressão.";
     Verified => "TLS 1.3 verified", "TLS 1.3 verificado";
-    Unconnected => "Not connected", "Sem conexão";
+    NotSignedIn => "Not signed in", "Sessão não iniciada";
+    OfflineRetrying => "Offline · retrying", "Desconectado · tentando novamente";
+    RetryNow => "Retry now", "Tentar agora";
     Connecting => "Connecting…", "Conectando…";
     Online => "Online", "Conectado";
     Offline => "Offline", "Desconectado";
