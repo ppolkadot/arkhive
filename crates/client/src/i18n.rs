@@ -168,6 +168,7 @@ translations! {
     Timeout => "The server took too long to respond.", "O servidor demorou demais para responder.";
     InvalidResponse => "The server returned an unexpected response.", "O servidor retornou uma resposta inesperada.";
     WorkerUnavailable => "Networking is unavailable. Restart Arkhive.", "A conexão de rede está indisponível. Reinicie o Arkhive.";
+    DraftOffline => "The connection stopped. Copy your changes before restarting Arkhive.", "A conexão caiu. Copie suas alterações antes de reiniciar o Arkhive.";
 }
 
 pub(crate) fn account_name(lang: Lang, role: Role, name: &str) -> &str {

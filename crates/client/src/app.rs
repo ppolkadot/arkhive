@@ -267,10 +267,19 @@ impl App {
         {
             true
         } else {
-            self.worker = None;
-            self.end_session(Some(Key::WorkerUnavailable));
+            self.worker_failed();
             false
         }
+    }
+
+    fn worker_failed(&mut self) {
+        let draft = self.editor.take().filter(editor::Dialog::dirty);
+        self.worker = None;
+        self.end_session(Some(Key::WorkerUnavailable));
+        self.editor = draft.map(|mut editor| {
+            editor.connection_lost();
+            editor
+        });
     }
 
     fn submit(&mut self, action: login::Submit, ctx: &Context) {
@@ -523,10 +532,7 @@ impl App {
             Event::SessionExpired if self.user.is_some() => {
                 self.end_session(Some(Key::SessionExpired))
             }
-            Event::WorkerUnavailable => {
-                self.worker = None;
-                self.end_session(Some(Key::WorkerUnavailable));
-            }
+            Event::WorkerUnavailable => self.worker_failed(),
             _ => {}
         }
     }
@@ -970,11 +976,6 @@ impl eframe::App for App {
         if had_account_dialog && self.account.is_none() {
             accounts::clear_password_history(ctx);
         }
-        if self.user.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        self.search_keys(ctx, now);
         if ctx.input(|input| input.viewport().close_requested())
             && self
                 .editor
@@ -983,6 +984,11 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        if self.user.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.search_keys(ctx, now);
         if self.archive.debounce.take_due(now) {
             self.fetch_results();
         }
@@ -1044,30 +1050,6 @@ impl eframe::App for App {
             }
             self.archive_ui(ui, lang, frame);
             if let Some(action) = self
-                .editor
-                .as_mut()
-                .and_then(|editor| editor.show(ui.ctx(), lang))
-            {
-                match action {
-                    editor::Action::Close => self.editor = None,
-                    editor::Action::Exit => {
-                        self.editor = None;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    editor::Action::Reload(id) => {
-                        let seq = self.archive.document_seq.advance();
-                        self.send(Command::OpenDocument { seq, id });
-                    }
-                    editor::Action::Save(save) => {
-                        if !self.send(Command::SaveDocument(save))
-                            && let Some(editor) = self.editor.as_mut()
-                        {
-                            editor.save_failed(NetError::WorkerUnavailable);
-                        }
-                    }
-                }
-            }
-            if let Some(action) = self
                 .account
                 .as_mut()
                 .and_then(|dialog| dialog.show(ui.ctx(), lang))
@@ -1086,6 +1068,27 @@ impl eframe::App for App {
                     self.login_ui(ui, lang);
                 });
         }
+        let connected = self.user.is_some() && self.worker.is_some();
+        if let Some(action) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.show(ui.ctx(), lang, connected))
+        {
+            match action {
+                editor::Action::Close => self.editor = None,
+                editor::Action::Exit => {
+                    self.editor = None;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                editor::Action::Reload(id) => {
+                    let seq = self.archive.document_seq.advance();
+                    self.send(Command::OpenDocument { seq, id });
+                }
+                editor::Action::Save(save) => {
+                    self.send(Command::SaveDocument(save));
+                }
+            }
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1098,13 +1101,13 @@ impl eframe::App for App {
 }
 
 fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<SearchKey>) {
-    if !available {
+    if !available || egui::Popup::is_any_open(ctx) {
         return (false, None);
     }
     let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
     let focus = ctx.memory(|memory| memory.focused());
     let query_focused = focus.is_none() || focus == Some(search::input_id());
-    if !query_focused && ctx.egui_wants_keyboard_input() {
+    if !query_focused && ctx.text_edit_focused() {
         return (focus_search, None);
     }
     let key = ctx.input_mut(|input| {
@@ -1205,6 +1208,82 @@ mod tests {
             assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::ArrowDown)));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn search_shortcut_leaves_focus_with_an_open_popup() {
+        let context = Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: EguiKey::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx();
+                egui::Popup::open_id(ctx, egui::Id::unique("open-department-menu"));
+                let (focus_search, navigation) = read_search_shortcuts(ctx, true);
+                assert!(!focus_search);
+                assert!(navigation.is_none());
+                assert!(ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)));
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn search_navigation_allows_non_text_focus_and_blocks_other_text_fields() {
+        let context = Context::default();
+        let down = || egui::Event::Key {
+            key: EguiKey::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let button_frame = |events| {
+            let mut navigation = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let button = ui.button("Result");
+                    button.request_focus();
+                    navigation = read_search_shortcuts(ui.ctx(), true).1;
+                },
+            );
+            output.textures_delta.clear();
+            navigation
+        };
+        button_frame(vec![]);
+        assert!(matches!(button_frame(vec![down()]), Some(SearchKey::Down)));
+
+        let mut other_text = String::new();
+        let mut text_frame = |events| {
+            let mut navigation = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let field = ui.text_edit_singleline(&mut other_text);
+                    field.request_focus();
+                    navigation = read_search_shortcuts(ui.ctx(), true).1;
+                },
+            );
+            output.textures_delta.clear();
+            navigation
+        };
+        text_frame(vec![]);
+        assert!(text_frame(vec![down()]).is_none());
     }
 
     #[test]
