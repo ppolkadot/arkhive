@@ -1,7 +1,7 @@
 [Setup]
 AppId={{CBC73A17-0B39-443A-AC9E-4F4856B462CE}
 AppName=Arkhive
-AppVersion=1.3.0
+AppVersion=1.3.1
 AppPublisher=kyokopp
 AppPublisherURL=https://github.com/ppolkadot/arkhive
 PrivilegesRequired=lowest
@@ -14,7 +14,7 @@ SourceDir=..
 SetupIconFile=assets\icon.ico
 LicenseFile=LICENSE
 OutputDir=installer\Output
-OutputBaseFilename=arkhive-setup-1.3.0
+OutputBaseFilename=arkhive-setup-1.3.1
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes

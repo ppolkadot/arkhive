@@ -8,14 +8,12 @@ Use o Arkhive para buscar e ler documentos internos. Os arquivos ficam em Markdo
 
 ### Instalar no Windows
 
-1. Baixe `arkhive-setup-1.3.0.exe` na [página da versão 1.3.0](https://github.com/ppolkadot/arkhive/releases/tag/v1.3.0).
+1. Baixe `arkhive-setup-1.3.1.exe` na [página da versão 1.3.1](https://github.com/ppolkadot/arkhive/releases/tag/v1.3.1).
 2. Execute o instalador. Como o arquivo não tem assinatura digital, o Windows SmartScreen pode exibir um aviso.
 3. Escolha Instalação completa e conclua a instalação. Você pode instalar sem permissões de administrador.
 4. No menu Iniciar, abra Arkhive Server. Mantenha aberta a janela que aparecer.
 5. No menu Iniciar, abra Arkhive.
 6. Entre com uma das contas abaixo.
-
-Se você instalou a versão 1.3.0, consulte o [guia daquela versão](https://github.com/ppolkadot/arkhive/blob/v1.3.0/README.md). Os passos abaixo descrevem o código-fonte atual.
 
 ### Executar pelo código-fonte
 
@@ -96,8 +94,6 @@ O selo TLS 1.3 verificado na barra inferior indica que a conexão com o servidor
 
 ## Capturas de tela
 
-As imagens mostram a interface do código-fonte atual. Veja as [capturas da versão 1.3.0](https://github.com/ppolkadot/arkhive/blob/v1.3.0/README.md#capturas-de-tela) no guia daquela versão.
-
 ![Arkhive em português com resultados de busca e um documento aberto](assets/screenshot-pt.png)
 
 ![Arkhive em inglês com resultados de busca e um documento aberto](assets/screenshot.png)
@@ -151,7 +147,7 @@ O servidor verifica as senhas com Argon2id e limita por IP as tentativas de logi
 
 O instalador é compatível com Windows x64. A instalação padrão inclui aplicativo, servidor e documentos. Se já houver um servidor disponível, escolha Apenas o cliente. Quando instala o servidor, o instalador gera o certificado e a chave secreta usada para assinar os tokens.
 
-A atualização da versão 1.2.0 para a 1.3.0 preserva a configuração, as contas, os documentos, os anexos e as credenciais do servidor. Feche o aplicativo e pare o servidor antes de atualizar. Se estiver atualizando da versão 1.0.0, defina `server.host` como `127.0.0.1` para uso no próprio computador. Para acesso pela rede local, execute o certgen novamente com o mesmo `--host`.
+A atualização da versão 1.2.0 ou 1.3.0 para a 1.3.1 preserva a configuração, as contas, os documentos, os anexos e as credenciais do servidor. Feche o aplicativo e pare o servidor antes de atualizar. Se estiver atualizando da versão 1.0.0, defina `server.host` como `127.0.0.1` para uso no próprio computador. Para acesso pela rede local, execute o certgen novamente com o mesmo `--host`.
 
 ### Cópia de segurança e restauração
 
@@ -167,7 +163,7 @@ Além dos requisitos para compilar pelo código-fonte, você precisa de PowerShe
 .\installer\build.ps1
 ```
 
-A compilação gera `arkhive-setup-1.3.0.exe` em `installer/Output`.
+A compilação gera `arkhive-setup-1.3.1.exe` em `installer/Output`.
 
 ## Como executar os testes
 
