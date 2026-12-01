@@ -25,6 +25,13 @@ const STOP_WORDS: &[&str] = &[
 const SNIPPET_LEN: usize = 160;
 const SNIPPET_LEAD: usize = 40;
 const ELLIPSIS: char = '\u{2026}';
+const HEADING_SEPARATOR: &str = " \u{b7} ";
+
+/// Result text and the matched word inside it, as character offsets.
+pub struct Snippet {
+    pub text: String,
+    pub highlight: Option<(u32, u32)>,
+}
 
 pub fn search(index: &Index, role: Role, query: &str, limit: usize) -> SearchResponse {
     search_department(index, role, query, limit, None)
@@ -60,10 +67,14 @@ pub fn search_department(
     let hits = matches
         .into_iter()
         .take(limit)
-        .map(|(value, doc)| SearchHit {
-            meta: doc.document.meta.clone(),
-            score: value as f32,
-            snippet: snippet(&doc.document.body, &tokens),
+        .map(|(value, doc)| {
+            let Snippet { text, highlight } = snippet_with_highlight(&doc.document.body, &tokens);
+            SearchHit {
+                meta: doc.document.meta.clone(),
+                score: value as f32,
+                snippet: text,
+                highlight,
+            }
         })
         .collect();
 
@@ -163,14 +174,21 @@ fn is_fuzzy_match(token: &str, token_len: usize, word: &str) -> bool {
 }
 
 pub fn snippet(body: &str, tokens: &[String]) -> String {
+    snippet_with_highlight(body, tokens).text
+}
+
+pub fn snippet_with_highlight(body: &str, tokens: &[String]) -> Snippet {
     if tokens.is_empty() {
         let mut chars = body.chars();
         let head: String = chars.by_ref().take(SNIPPET_LEN - 1).collect();
-        let mut result = clean(&head);
+        let mut text = clean(&head);
         if chars.next().is_some() {
-            result.push(ELLIPSIS);
+            text.push(ELLIPSIS);
         }
-        return result;
+        return Snippet {
+            text,
+            highlight: None,
+        };
     }
     let chars: Vec<char> = body.chars().collect();
     let total = chars.len();
@@ -212,14 +230,22 @@ pub fn snippet(body: &str, tokens: &[String]) -> String {
     }
 
     let window: String = chars[start..end].iter().collect();
-    let mut text = clean(&window);
+    let (mut text, spans) = clean_with_spans(&window);
+    let lead_chars = usize::from(start > 0);
+    let highlight = anchor.and_then(|_| {
+        let first = anchor_start.checked_sub(start)?;
+        let last = match_end.checked_sub(start)?.checked_sub(1)?;
+        let from = spans.get(first)?.0;
+        let to = spans.get(last)?.1;
+        (from < to).then(|| ((from + lead_chars) as u32, (to + lead_chars) as u32))
+    });
     if start > 0 {
         text.insert(0, ELLIPSIS);
     }
     if end < total {
         text.push(ELLIPSIS);
     }
-    text
+    Snippet { text, highlight }
 }
 
 fn first_match(normalized: &str, tokens: &[String]) -> Option<(usize, usize)> {
@@ -251,15 +277,76 @@ fn find_word(normalized: &str, matches: impl Fn(&str) -> bool) -> Option<(usize,
 }
 
 fn clean(text: &str) -> String {
-    let replaced: String = text
-        .chars()
-        .filter_map(|ch| match ch {
-            '#' | '*' | '`' | '>' | '~' => None,
-            '|' => Some(' '),
-            other => Some(other),
-        })
-        .collect();
-    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+    clean_with_spans(text).0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    None,
+    Space,
+    Heading,
+}
+
+/// Strips Markdown marks and collapses whitespace. A heading line is joined to the
+/// next text with a separator. Also returns, for each input character, where it
+/// landed in the output as a character range (empty when it was dropped).
+fn clean_with_spans(text: &str) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::new();
+    let mut length = 0usize;
+    let mut spans = Vec::with_capacity(text.len());
+    let mut gap = Gap::None;
+    let mut line_start = true;
+    let mut heading = false;
+    let mut line_has_text = false;
+    for ch in text.chars() {
+        if ch == '\n' {
+            let next = if heading && line_has_text {
+                Gap::Heading
+            } else {
+                Gap::Space
+            };
+            gap = gap.max(next);
+            line_start = true;
+            heading = false;
+            line_has_text = false;
+            spans.push((length, length));
+            continue;
+        }
+        if ch == '#' && line_start {
+            heading = true;
+            spans.push((length, length));
+            continue;
+        }
+        if matches!(ch, '#' | '*' | '`' | '>' | '~') {
+            spans.push((length, length));
+            continue;
+        }
+        if ch.is_whitespace() || ch == '|' {
+            gap = gap.max(Gap::Space);
+            spans.push((length, length));
+            continue;
+        }
+        if length > 0 {
+            match gap {
+                Gap::Heading => {
+                    out.push_str(HEADING_SEPARATOR);
+                    length += HEADING_SEPARATOR.chars().count();
+                }
+                Gap::Space => {
+                    out.push(' ');
+                    length += 1;
+                }
+                Gap::None => {}
+            }
+        }
+        gap = Gap::None;
+        line_start = false;
+        line_has_text = true;
+        out.push(ch);
+        spans.push((length, length + 1));
+        length += 1;
+    }
+    (out, spans)
 }
 
 #[cfg(test)]
@@ -544,7 +631,81 @@ mod tests {
     fn snippet_strips_markdown_and_collapses_whitespace() {
         let body = "# Title\n\n**Bold**   and `code`\n\n> quote | cell";
         let text = snippet(body, &["bold".to_owned()]);
-        assert_eq!(text, "Title Bold and code quote cell");
+        assert_eq!(text, "Title \u{b7} Bold and code quote cell");
+    }
+
+    #[test]
+    fn heading_is_joined_to_the_next_line_with_a_separator() {
+        assert_eq!(
+            snippet("# Intro\nFirst step", &[]),
+            "Intro \u{b7} First step"
+        );
+        assert_eq!(
+            snippet("## Intro  \n\n\nFirst step\nsecond line", &[]),
+            "Intro \u{b7} First step second line"
+        );
+        assert_eq!(snippet("plain\nlines", &[]), "plain lines");
+        assert_eq!(snippet("# Only a heading", &[]), "Only a heading");
+        assert_eq!(snippet("text\n#\nmore", &[]), "text more");
+    }
+
+    fn highlighted(body: &str, token: &str) -> (String, String) {
+        let found = snippet_with_highlight(body, &[token.to_owned()]);
+        let (from, to) = found.highlight.expect("highlight");
+        let word: String = found
+            .text
+            .chars()
+            .skip(from as usize)
+            .take((to - from) as usize)
+            .collect();
+        (found.text, word)
+    }
+
+    #[test]
+    fn highlight_covers_the_matched_word_after_cleaning() {
+        let (text, word) = highlighted("# Title\n\n**Bold**   and `code`\n\n> quote", "code");
+        assert_eq!(text, "Title \u{b7} Bold and code quote");
+        assert_eq!(word, "code");
+        let (_, word) = highlighted("# Title\n\nBody text", "body");
+        assert_eq!(word, "Body");
+    }
+
+    #[test]
+    fn highlight_keeps_original_accents_and_counts_the_leading_ellipsis() {
+        let body = format!(
+            "{} Pol\u{ed}tica de F\u{e9}rias {}",
+            "x ".repeat(80),
+            "y ".repeat(80)
+        );
+        let (text, word) = highlighted(&body, "ferias");
+        assert!(text.starts_with(ELLIPSIS));
+        assert!(text.ends_with(ELLIPSIS));
+        assert_eq!(word, "F\u{e9}rias");
+    }
+
+    #[test]
+    fn highlight_follows_prefix_matches_and_multibyte_text() {
+        let body = "\u{65e5}\u{672c}\u{8a9e} ".repeat(60) + "armazenamento seco";
+        let (_, word) = highlighted(&body, "armazen");
+        assert_eq!(word, "armazenamento");
+    }
+
+    #[test]
+    fn highlight_is_absent_without_a_body_match() {
+        let found = snippet_with_highlight("word ".repeat(100).as_str(), &["absent".to_owned()]);
+        assert!(found.highlight.is_none());
+        assert!(snippet_with_highlight("body", &[]).highlight.is_none());
+    }
+
+    #[test]
+    fn search_hit_carries_the_highlight() {
+        let index = index_of(vec![public("a", "Alpha", "# Steps\nWash the equipment")]);
+        let hit = &search(&index, Role::Staff, "equipment", 5).hits[0];
+        assert_eq!(hit.snippet, "Steps \u{b7} Wash the equipment");
+        assert_eq!(hit.highlight, Some((17, 26)));
+        let title_only = index_of(vec![public("b", "Equipment", "plain text")]);
+        let hit = &search(&title_only, Role::Staff, "equipment", 5).hits[0];
+        assert_eq!(hit.highlight, None);
     }
 
     #[test]

@@ -24,6 +24,12 @@ if (-not $iscc) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+$target = 'x86_64-pc-windows-msvc'
+$binaries = @('arkhive-server', 'arkhive-client', 'arkhive-certgen')
+$binaryArgs = foreach ($binary in $binaries) {
+    '--bin'
+    $binary
+}
 $isccArgs = @()
 if ($OutputDirectory) {
     $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
@@ -41,18 +47,54 @@ $rustFlags = @(
     }
 )
 
-$rustFlags += @(
-    "--remap-path-prefix=$($root.Replace('/', '\'))=/arkhive"
-    "--remap-path-prefix=$($root.Replace('\', '/'))=/arkhive"
-    '--remap-path-scope=object'
-)
-
 Push-Location -LiteralPath $root
 try {
+    $rustc = if ($env:RUSTC) { $env:RUSTC } else { 'rustc' }
+    $sysroot = & $rustc --print sysroot
+    if ($LASTEXITCODE -ne 0 -or -not $sysroot) {
+        throw 'Could not find the Rust toolchain directory.'
+    }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    $localPaths = @()
+    foreach ($mapping in @(
+        @{ Path = $root; Alias = '/arkhive' }
+        @{ Path = $cargoHome; Alias = '/cargo' }
+        @{ Path = $rustupHome; Alias = '/rustup' }
+        @{ Path = $sysroot; Alias = '/rust-toolchain' }
+    )) {
+        $from = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($mapping.Path)
+        $windowsPath = $from.Replace('/', '\')
+        $slashPath = $from.Replace('\', '/')
+        $rustFlags += "--remap-path-prefix=$windowsPath=$($mapping.Alias)"
+        $rustFlags += "--remap-path-prefix=$slashPath=$($mapping.Alias)"
+        $localPaths += $windowsPath, $slashPath
+    }
+    if ($env:USERPROFILE) {
+        $localPaths += $env:USERPROFILE.Replace('/', '\'), $env:USERPROFILE.Replace('\', '/')
+    }
+    $rustFlags += '--remap-path-scope=object'
     $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join $separator
-    cargo build --release --target x86_64-pc-windows-msvc --target-dir target --bin arkhive-server --bin arkhive-client --bin arkhive-certgen
+    cargo build --locked --release --target $target --target-dir target @binaryArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Cargo release build failed with exit code $LASTEXITCODE."
+    }
+
+    # Map bytes directly to characters so both narrow and wide paths can be searched.
+    $byteEncoding = [Text.Encoding]::GetEncoding(28591)
+    $encodedPaths = foreach ($path in ($localPaths | Select-Object -Unique)) {
+        $byteEncoding.GetString([Text.Encoding]::UTF8.GetBytes($path))
+        $byteEncoding.GetString([Text.Encoding]::Unicode.GetBytes($path))
+    }
+    $binaryDir = Join-Path $root "target/$target/release"
+    foreach ($binary in $binaries) {
+        $file = Join-Path $binaryDir "$binary.exe"
+        $contents = $byteEncoding.GetString([IO.File]::ReadAllBytes($file))
+        foreach ($path in $encodedPaths) {
+            if ($contents.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Local build path found in $binary.exe. Packaging stopped."
+            }
+        }
     }
 
     & $iscc @isccArgs

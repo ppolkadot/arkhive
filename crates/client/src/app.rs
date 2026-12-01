@@ -17,14 +17,16 @@ use crate::net::{
     Worker,
 };
 use crate::state::{Debounce, KeyAction, SearchKey, Selection, Sequence};
-use crate::theme;
 use crate::views::status::Connection;
-use crate::views::{Load, accounts, editor, login, search, status, viewer};
+use crate::views::{Load, accounts, editor, login, search, status, toast, viewer};
+use crate::{icons, theme};
 
 const PREFERENCES: &str = "preferences";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_PINS: usize = 128;
 const NOTICE_TIME: Duration = Duration::from_secs(4);
+const TOAST_FADE_IN: f32 = 0.18;
+const TOAST_FADE_OUT: f32 = 0.12;
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
@@ -33,6 +35,8 @@ struct Preferences {
     reduce_motion: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pins: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    results_width: Option<f32>,
 }
 
 fn startup_settings(
@@ -54,6 +58,9 @@ fn startup_settings(
             reduce_motion: saved
                 .as_ref()
                 .is_some_and(|preferences| preferences.reduce_motion),
+            results_width: saved
+                .as_ref()
+                .and_then(|preferences| preferences.results_width),
             pins: saved.map_or_else(BTreeMap::new, |preferences| preferences.pins),
         },
     )
@@ -67,11 +74,23 @@ struct Notice {
 
 impl Notice {
     fn new(key: Key, error: bool) -> Self {
+        Self::at(key, error, Instant::now())
+    }
+
+    fn at(key: Key, error: bool, now: Instant) -> Self {
         Self {
             key,
             error,
-            expires: (!error).then(|| Instant::now() + NOTICE_TIME),
+            expires: (!error).then(|| now + NOTICE_TIME),
         }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|expires| expires > now)
+    }
+
+    fn dismiss(&mut self, now: Instant) {
+        self.expires = Some(now);
     }
 }
 
@@ -94,7 +113,10 @@ struct Archive {
     attachments: Load<Vec<AttachmentInfo>>,
     attachments_seq: Sequence,
     attachment_transfer: Option<String>,
+    transfer_label: Option<(Key, String)>,
+    results_since: Option<Instant>,
     confirm_delete: Option<String>,
+    viewer_scroll: Option<viewer::Scroll>,
 }
 
 impl Default for Archive {
@@ -118,12 +140,27 @@ impl Default for Archive {
             attachments: Load::Empty,
             attachments_seq: Sequence::default(),
             attachment_transfer: None,
+            transfer_label: None,
+            results_since: None,
             confirm_delete: None,
+            viewer_scroll: None,
         }
     }
 }
 
 impl Archive {
+    /// Marks a results request as running. Rows already on screen stay until the reply arrives.
+    fn begin_refresh(&mut self, now: Instant) {
+        if !matches!(self.results, Load::Ready(_)) {
+            self.results = Load::Loading;
+        }
+        self.results_since.get_or_insert(now);
+    }
+
+    fn refreshing(&self) -> bool {
+        self.results_since.is_some()
+    }
+
     fn showing_document(&self, id: &str) -> bool {
         matches!(&self.document, Load::Ready(document) if document.meta.id == id)
     }
@@ -144,11 +181,17 @@ pub struct App {
     login_error: Option<Key>,
     login_pending: bool,
     focus_login: bool,
+    login: login::State,
     focus_search: bool,
     icon: Option<egui::TextureHandle>,
     user: Option<User>,
     account: Option<accounts::Dialog>,
     editor: Option<editor::Dialog>,
+    /// Widget to focus again once the editor closes.
+    editor_opener: Option<egui::Id>,
+    /// Widget to focus again once the accounts dialog closes.
+    account_opener: Option<egui::Id>,
+    print_dir: Option<tempfile::TempDir>,
     attachment_dialog: dialog::Dialog,
     password_warning_dismissed: bool,
     connection: Connection,
@@ -158,7 +201,7 @@ pub struct App {
 }
 
 pub fn run(config: Result<ClientConfig, ConfigError>) -> eframe::Result {
-    crate::print::purge();
+    crate::print::purge_legacy_files();
     let lang = Lang::from_locale(sys_locale::get_locale().as_deref());
     let icon = image::load_from_memory_with_format(theme::ICON, image::ImageFormat::Png)
         .ok()
@@ -239,11 +282,15 @@ impl App {
             login_error,
             login_pending: false,
             focus_login: true,
+            login: login::State::default(),
             focus_search: false,
             icon,
             user: None,
             account: None,
             editor: None,
+            editor_opener: None,
+            account_opener: None,
+            print_dir: None,
             attachment_dialog: dialog::Dialog::default(),
             password_warning_dismissed: false,
             connection: Connection::Offline,
@@ -255,7 +302,9 @@ impl App {
 
     fn send(&mut self, command: Command) -> bool {
         if matches!(command, Command::Accounts(AccountsCommand::Change(_))) {
+            self.archive.reload_pending = false;
             self.archive.attachment_transfer = None;
+            self.archive.transfer_label = None;
             self.archive.attachments = Load::Empty;
             self.archive.attachments_seq.advance();
             self.attachment_dialog.invalidate();
@@ -267,10 +316,19 @@ impl App {
         {
             true
         } else {
-            self.worker = None;
-            self.end_session(Some(Key::WorkerUnavailable));
+            self.worker_failed();
             false
         }
+    }
+
+    fn worker_failed(&mut self) {
+        let draft = self.editor.take().filter(editor::Dialog::dirty);
+        self.worker = None;
+        self.end_session(Some(Key::WorkerUnavailable));
+        self.editor = draft.map(|mut editor| {
+            editor.connection_lost();
+            editor
+        });
     }
 
     fn submit(&mut self, action: login::Submit, ctx: &Context) {
@@ -296,9 +354,8 @@ impl App {
     }
 
     fn end_session(&mut self, error: Option<Key>) {
-        if self.user.take().is_some() {
-            crate::print::purge();
-        }
+        self.user = None;
+        self.print_dir = None;
         self.account = None;
         self.editor = None;
         self.attachment_dialog.invalidate();
@@ -312,6 +369,7 @@ impl App {
         self.login_pending = false;
         self.login_error = error;
         self.focus_login = true;
+        self.login.reset();
         self.archive = Archive::default();
     }
 
@@ -349,6 +407,7 @@ impl App {
                 if self.user.is_some() && self.archive.result_seq.accepts(seq) =>
             {
                 self.observe(result.as_ref().map_err(|error| *error));
+                self.archive.results_since = None;
                 self.archive.results = match result {
                     Ok(mut rows) => {
                         if self.archive.query.trim().is_empty() {
@@ -400,6 +459,14 @@ impl App {
                     Err(error) => Notice::new(error.key(), true),
                 });
             }
+            Event::SessionInfo(Ok(info)) if self.user.is_some() => {
+                if !info.default_password {
+                    self.password_warning_dismissed = false;
+                }
+                if let Some(user) = &mut self.user {
+                    user.info = info;
+                }
+            }
             Event::Accounts(result) if self.user.is_some() => {
                 if let Some(user) = &mut self.user {
                     match &result {
@@ -417,8 +484,13 @@ impl App {
                         _ => {}
                     }
                 }
-                if matches!(result, Ok(AccountsReply::PasswordChanged)) {
-                    self.archive.reload_pending = false;
+                if matches!(
+                    result,
+                    Ok(AccountsReply::PasswordChanged
+                        | AccountsReply::Reset
+                        | AccountsReply::User(_))
+                ) {
+                    self.send(Command::SessionInfo);
                 }
                 if matches!(result, Ok(AccountsReply::PasswordChanged))
                     || matches!(self.archive.results, Load::Loading)
@@ -495,6 +567,7 @@ impl App {
                 if self.archive.attachment_transfer.as_deref() == Some(id.as_str()) =>
             {
                 self.archive.attachment_transfer = None;
+                self.archive.transfer_label = None;
                 if self.archive.showing_document(&id) {
                     self.observe(result);
                     self.archive.reload_message = Some(match result {
@@ -523,10 +596,7 @@ impl App {
             Event::SessionExpired if self.user.is_some() => {
                 self.end_session(Some(Key::SessionExpired))
             }
-            Event::WorkerUnavailable => {
-                self.worker = None;
-                self.end_session(Some(Key::WorkerUnavailable));
-            }
+            Event::WorkerUnavailable => self.worker_failed(),
             _ => {}
         }
     }
@@ -563,7 +633,7 @@ impl App {
             }
         };
         if self.send(command) {
-            self.archive.results = Load::Loading;
+            self.archive.begin_refresh(Instant::now());
             self.connecting_if_offline();
         }
     }
@@ -573,7 +643,7 @@ impl App {
         self.archive.reselect = None;
         self.archive.scroll_to = Some(0);
         self.archive.result_seq.advance();
-        self.archive.results = Load::Loading;
+        self.archive.begin_refresh(now);
         if self.archive.query.trim().is_empty() {
             self.fetch_results();
         } else {
@@ -668,8 +738,22 @@ impl App {
     }
 
     fn start_transfer(&mut self, id: String, command: Command) {
-        if self.archive.attachment_transfer.is_none() && self.send(command) {
+        if self.archive.attachment_transfer.is_some() {
+            return;
+        }
+        let file_name = |path: &std::path::Path| {
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        };
+        let label = match &command {
+            Command::UploadAttachment { path, .. } => Some((Key::UploadingFile, file_name(path))),
+            Command::DownloadAttachment { name, .. } => Some((Key::SavingFile, name.clone())),
+            Command::DeleteAttachment { name, .. } => Some((Key::DeletingFile, name.clone())),
+            _ => None,
+        };
+        if self.send(command) {
             self.archive.attachment_transfer = Some(id);
+            self.archive.transfer_label = label;
         }
     }
 
@@ -702,22 +786,42 @@ impl App {
         self.start_transfer(id, command);
     }
 
+    fn is_staff(&self) -> bool {
+        self.user
+            .as_ref()
+            .is_some_and(|user| user.info.role == Role::Staff)
+    }
+
     fn shortcuts_available(&self) -> bool {
-        self.account.is_none() && self.editor.is_none()
+        self.account.is_none() && self.editor.is_none() && self.archive.confirm_delete.is_none()
     }
 
     fn search_keys(&mut self, ctx: &Context, now: Instant) {
-        let (focus_search, key) = read_search_shortcuts(ctx, self.shortcuts_available());
+        let available = self.shortcuts_available();
+        let (focus_search, key) = read_search_shortcuts(ctx, available);
         self.focus_search |= focus_search;
+        if let Some(scroll) = read_viewer_keys(ctx, available, self.archive.query.is_empty()) {
+            self.archive.viewer_scroll = Some(scroll);
+        }
+        let has_document = matches!(self.archive.document, Load::Ready(_));
+        match read_editor_shortcut(ctx, available, self.is_staff(), has_document) {
+            Some(EditorShortcut::New) => self.editor = Some(editor::Dialog::new(None)),
+            Some(EditorShortcut::Edit) => {
+                if let Load::Ready(document) = &self.archive.document {
+                    self.editor = Some(editor::Dialog::new(Some(document)));
+                }
+            }
+            None => {}
+        }
         if let Some(key) = key {
             let count = match &self.archive.results {
-                Load::Ready(rows) => rows.len(),
+                Load::Ready(rows) if !self.archive.refreshing() => rows.len(),
                 _ => 0,
             };
             match self
                 .archive
                 .selection
-                .handle(key, count, self.archive.query.is_empty())
+                .handle(key, count, self.archive.query.trim().is_empty())
             {
                 KeyAction::None => {}
                 KeyAction::ScrollTo(index) => self.archive.scroll_to = Some(index),
@@ -748,32 +852,77 @@ impl App {
         }
     }
 
-    fn notice(&mut self, ui: &Ui) -> Option<(Key, bool, f32)> {
-        let now = Instant::now();
-        let active = self.archive.reload_message.as_ref().is_some_and(|notice| {
-            notice.expires.is_none_or(|expires| {
-                if expires > now {
-                    ui.ctx().request_repaint_after(expires - now);
-                }
-                expires > now
-            })
-        });
-        let opacity = theme::animated(ui, egui::Id::unique("archive-notice"), active);
-        if !active && opacity == 0.0 {
-            self.archive.reload_message = None;
+    fn busy_text(&self, lang: Lang) -> Option<String> {
+        if self.archive.attachment_transfer.is_some()
+            && let Some((key, name)) = &self.archive.transfer_label
+        {
+            Some(format!("{} {name}", t(lang, *key)))
+        } else if self.attachment_dialog.busy() {
+            Some(t(lang, Key::WaitingForDialog).to_owned())
+        } else {
+            None
         }
-        self.archive
+    }
+
+    /// Shows the one toast: work in progress first, then the latest notice.
+    fn toast(&mut self, ui: &Ui, lang: Lang, corner: egui::Pos2) {
+        let now = Instant::now();
+        let busy = self.busy_text(lang);
+        let notice_active = self
+            .archive
             .reload_message
             .as_ref()
-            .map(|notice| (notice.key, notice.error, opacity))
+            .is_some_and(|notice| notice.active(now));
+        if let Some(expires) = self
+            .archive
+            .reload_message
+            .as_ref()
+            .and_then(|notice| notice.expires)
+            && expires > now
+        {
+            ui.ctx().request_repaint_after(expires - now);
+        }
+        let modal_open = !self.shortcuts_available();
+        let wanted = busy.is_some() || notice_active;
+        let opacity = theme::animated_for(
+            ui,
+            egui::Id::unique("archive-notice"),
+            wanted && !modal_open,
+            TOAST_FADE_IN,
+            TOAST_FADE_OUT,
+        );
+        if !wanted && opacity == 0.0 {
+            self.archive.reload_message = None;
+        }
+        if opacity == 0.0 {
+            return;
+        }
+        let (kind, text) = match (&busy, &self.archive.reload_message) {
+            (Some(text), _) => (toast::Kind::Busy, text.clone()),
+            (None, Some(notice)) => (
+                if notice.error {
+                    toast::Kind::Error
+                } else {
+                    toast::Kind::Info
+                },
+                t(lang, notice.key).to_owned(),
+            ),
+            (None, None) => return,
+        };
+        let toast = toast::Toast {
+            kind,
+            text: &text,
+            opacity,
+        };
+        if toast::show(ui.ctx(), lang, corner, toast)
+            && let Some(notice) = &mut self.archive.reload_message
+        {
+            notice.dismiss(now);
+        }
     }
 
     fn archive_ui(&mut self, ui: &mut Ui, lang: Lang, frame: &eframe::Frame) {
-        let staff = self
-            .user
-            .as_ref()
-            .is_some_and(|user| user.info.role == shared::Role::Staff);
-        let reload_message = self.notice(ui);
+        let staff = self.is_staff();
         let bar = search::bar(
             ui,
             lang,
@@ -784,10 +933,9 @@ impl App {
                 department: &mut self.archive.department,
                 staff,
                 reload_pending: self.archive.reload_pending,
-                reload_message,
             },
         );
-        if bar.new_document && self.editor.is_none() {
+        if bar.new_document && self.editor.is_none() && self.account.is_none() {
             self.editor = Some(editor::Dialog::new(None));
         }
         if bar.reload && self.send(Command::Reload) {
@@ -806,20 +954,50 @@ impl App {
                 ui.ctx().request_repaint_after(remaining);
             }
         }
-        let scroll_to = if matches!(self.archive.results, Load::Ready(_)) {
-            self.archive.scroll_to.take()
-        } else {
-            None
-        };
+        let scroll_to =
+            if matches!(self.archive.results, Load::Ready(_)) && !self.archive.refreshing() {
+                self.archive.scroll_to.take()
+            } else {
+                None
+            };
         let actions = search::results(
             ui,
             lang,
-            &self.archive.results,
-            self.archive.query.trim().is_empty(),
-            self.archive.selection.index(),
-            scroll_to,
-            self.pins(),
+            search::Results {
+                load: &self.archive.results,
+                recent: self.archive.query.trim().is_empty(),
+                selected: self.archive.selection.index(),
+                scroll_to,
+                pins: self.pins(),
+                waiting: self.archive.results_since.map(|since| since.elapsed()),
+                width: self.preferences.results_width,
+                filtered: self.archive.department.is_some(),
+                guest: self
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.info.role == shared::Role::Guest),
+            },
         );
+        if let Some(width) = actions.width
+            && self
+                .preferences
+                .results_width
+                .is_none_or(|saved| (saved - width).abs() >= 1.0)
+        {
+            self.preferences.results_width = Some(width);
+        }
+        if actions.clear_search {
+            self.archive.query.clear();
+            self.query_changed(Instant::now());
+            self.focus_search = true;
+        }
+        if actions.all_departments {
+            self.archive.department = None;
+            self.archive.selection.clear();
+            self.archive.reselect = None;
+            self.archive.scroll_to = Some(0);
+            self.fetch_results();
+        }
         if let Some(index) = actions.selected {
             self.open_row(index);
             self.focus_search = true;
@@ -836,6 +1014,7 @@ impl App {
             .document_id
             .as_ref()
             .is_some_and(|id| self.pins().contains(id));
+        let was_confirming = self.archive.confirm_delete.is_some();
         let action = viewer::show(
             ui,
             lang,
@@ -847,22 +1026,27 @@ impl App {
                 staff,
                 attachments: &self.archive.attachments,
                 busy: self.archive.attachment_transfer.is_some() || self.attachment_dialog.busy(),
-                transferring: self.archive.attachment_transfer.is_some(),
                 confirm_delete: &mut self.archive.confirm_delete,
+                scroll: self.archive.viewer_scroll.take(),
             },
         );
+        if was_confirming && self.archive.confirm_delete.is_none() {
+            self.focus_search = true;
+        }
         if let Some(id) = self.archive.document_id.clone() {
             match action {
                 viewer::Action::Retry => self.open_document(id),
                 viewer::Action::Pin => self.toggle_pin(id),
                 viewer::Action::Edit => {
-                    if let Load::Ready(document) = &self.archive.document {
+                    if self.account.is_none()
+                        && let Load::Ready(document) = &self.archive.document
+                    {
                         self.editor = Some(editor::Dialog::new(Some(document)));
                     }
                 }
                 viewer::Action::Print => {
                     if let Load::Ready(document) = &self.archive.document
-                        && crate::print::open(lang, document).is_err()
+                        && crate::print::open(&mut self.print_dir, lang, document).is_err()
                     {
                         self.archive.reload_message = Some(Notice::new(Key::PrintFailed, true));
                     }
@@ -935,13 +1119,13 @@ impl App {
                 (key, path)
             })
         };
-        let allow_guest_button = self.allow_guest_button
+        let guest_available = self.allow_guest_button
             && self
                 .guest_availability
                 .as_ref()
                 .is_none_or(|(server, allowed)| server != self.server.trim() || *allowed);
         let action = login::show(
-            ui.ctx(),
+            ui,
             lang,
             login::View {
                 server: &mut self.server,
@@ -950,10 +1134,12 @@ impl App {
                 error,
                 pending: self.login_pending,
                 enabled: self.worker.is_some(),
-                allow_guest_button,
+                allow_guest_button: self.allow_guest_button,
+                guest_available,
                 focus: std::mem::take(&mut self.focus_login),
                 icon: self.icon.as_ref(),
             },
+            &mut self.login,
         );
         if let Some(action) = action {
             self.submit(action, ui.ctx());
@@ -970,11 +1156,6 @@ impl eframe::App for App {
         if had_account_dialog && self.account.is_none() {
             accounts::clear_password_history(ctx);
         }
-        if self.user.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        self.search_keys(ctx, now);
         if ctx.input(|input| input.viewport().close_requested())
             && self
                 .editor
@@ -983,6 +1164,11 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        if self.user.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.search_keys(ctx, now);
         if self.archive.debounce.take_due(now) {
             self.fetch_results();
         }
@@ -1004,6 +1190,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        theme::track_input(ui.ctx());
         let status = status::show(
             ui,
             &mut self.preferences.lang,
@@ -1012,65 +1199,80 @@ impl eframe::App for App {
             self.verified,
             self.user.as_ref(),
         );
+        let free = ui.available_rect_before_wrap();
+        let toast_corner = egui::pos2(
+            free.right() - theme::space::LG,
+            free.bottom() - theme::space::LG,
+        );
         if status.logout && self.editor.is_none() && self.send(Command::Logout) {
             self.end_session(None);
+        }
+        if status.retry && self.user.is_some() && self.send(Command::Health) {
+            self.connection = Connection::Connecting;
+            self.next_health = Some(Instant::now() + HEALTH_INTERVAL);
         }
         let lang = self.preferences.lang;
         let warning =
             should_show_password_warning(self.user.as_ref(), self.password_warning_dismissed);
         let warning_opacity = theme::animated(ui, egui::Id::unique("default-password"), warning);
         if self.user.is_none() {
-            theme::animated(ui, egui::Id::unique("archive-notice"), false);
+            theme::animated_for(ui, egui::Id::unique("archive-notice"), false, 0.0, 0.0);
         }
         if let Some(user) = &self.user {
-            if status.profile {
-                self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
-            }
-            if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
-                self.account = Some(accounts::Dialog::users());
+            if self.account.is_none() && self.editor.is_none() {
+                if status.profile {
+                    self.account = Some(accounts::Dialog::profile(user.info.display_name.clone()));
+                } else if status.admin && self.send(Command::Accounts(AccountsCommand::List)) {
+                    self.account = Some(accounts::Dialog::users());
+                }
             }
             if warning_opacity > 0.0 {
+                let mut manage = false;
                 egui::Panel::top("default-password")
                     .resizable(false)
+                    .frame(
+                        Frame::new()
+                            .fill(theme::ERROR_BG)
+                            .inner_margin(theme::pad(theme::space::LG, theme::space::SM)),
+                    )
                     .show(ui, |ui| {
                         ui.multiply_opacity(warning_opacity);
                         ui.horizontal(|ui| {
+                            ui.label(icons::glyph(icons::WARNING, theme::ICON_MD, theme::WARNING));
                             ui.label(t(lang, Key::DefaultPassword));
-                            if ui.small_button(t(lang, Key::Dismiss)).clicked() {
-                                self.password_warning_dismissed = true;
-                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let size = egui::vec2(0.0, theme::CONTROL);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(t(lang, Key::Dismiss)).min_size(size),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.password_warning_dismissed = true;
+                                    }
+                                    manage = ui
+                                        .add(egui::Button::new(t(lang, Key::Users)).min_size(size))
+                                        .clicked();
+                                },
+                            );
                         });
                     });
+                if manage
+                    && self.account.is_none()
+                    && self.editor.is_none()
+                    && self.send(Command::Accounts(AccountsCommand::List))
+                {
+                    self.account = Some(accounts::Dialog::users());
+                }
             }
             self.archive_ui(ui, lang, frame);
             if let Some(action) = self
-                .editor
-                .as_mut()
-                .and_then(|editor| editor.show(ui.ctx(), lang))
-            {
-                match action {
-                    editor::Action::Close => self.editor = None,
-                    editor::Action::Exit => {
-                        self.editor = None;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    editor::Action::Reload(id) => {
-                        let seq = self.archive.document_seq.advance();
-                        self.send(Command::OpenDocument { seq, id });
-                    }
-                    editor::Action::Save(save) => {
-                        if !self.send(Command::SaveDocument(save))
-                            && let Some(editor) = self.editor.as_mut()
-                        {
-                            editor.save_failed(NetError::WorkerUnavailable);
-                        }
-                    }
-                }
-            }
-            if let Some(action) = self
                 .account
                 .as_mut()
-                .and_then(|dialog| dialog.show(ui.ctx(), lang))
+                .zip(self.user.as_ref())
+                .and_then(|(dialog, user)| dialog.show(ui.ctx(), lang, &user.info.username))
             {
                 match action {
                     accounts::Action::Close => self.account = None,
@@ -1086,6 +1288,44 @@ impl eframe::App for App {
                     self.login_ui(ui, lang);
                 });
         }
+        let connected = self.user.is_some() && self.worker.is_some();
+        if let Some(action) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.show(ui.ctx(), lang, connected, &self.archive.departments))
+        {
+            match action {
+                editor::Action::Close => self.editor = None,
+                editor::Action::Exit => {
+                    self.editor = None;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                editor::Action::Reload(id) => {
+                    let seq = self.archive.document_seq.advance();
+                    self.send(Command::OpenDocument { seq, id });
+                }
+                editor::Action::Save(save) => {
+                    self.send(Command::SaveDocument(save));
+                }
+            }
+        }
+        if let Some(account) = &self.account {
+            self.account_opener = account.opener();
+        } else if let Some(opener) = self.account_opener.take()
+            && self.user.is_some()
+        {
+            ui.ctx().memory_mut(|memory| memory.request_focus(opener));
+        }
+        if let Some(editor) = &self.editor {
+            self.editor_opener = editor.opener();
+        } else if let Some(opener) = self.editor_opener.take()
+            && self.user.is_some()
+        {
+            ui.ctx().memory_mut(|memory| memory.request_focus(opener));
+        }
+        if self.user.is_some() {
+            self.toast(ui, lang, toast_corner);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1098,13 +1338,13 @@ impl eframe::App for App {
 }
 
 fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<SearchKey>) {
-    if !available {
+    if !available || egui::Popup::is_any_open(ctx) {
         return (false, None);
     }
     let focus_search = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K));
     let focus = ctx.memory(|memory| memory.focused());
     let query_focused = focus.is_none() || focus == Some(search::input_id());
-    if !query_focused && ctx.egui_wants_keyboard_input() {
+    if !query_focused && ctx.text_edit_focused() {
         return (focus_search, None);
     }
     let key = ctx.input_mut(|input| {
@@ -1125,6 +1365,73 @@ fn read_search_shortcuts(ctx: &Context, available: bool) -> (bool, Option<Search
         None
     });
     (focus_search, key)
+}
+
+enum EditorShortcut {
+    New,
+    Edit,
+}
+
+/// Ctrl+N opens a new document, Ctrl+E the one on screen. Both need staff and no open dialog or menu.
+fn read_editor_shortcut(
+    ctx: &Context,
+    available: bool,
+    staff: bool,
+    has_document: bool,
+) -> Option<EditorShortcut> {
+    if !available || !staff || egui::Popup::is_any_open(ctx) {
+        return None;
+    }
+    // On macOS Ctrl+N and Ctrl+E move the caret inside text fields.
+    if ctx.os() == egui::os::OperatingSystem::Mac && ctx.text_edit_focused() {
+        return None;
+    }
+    ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::CTRL, EguiKey::N) {
+            Some(EditorShortcut::New)
+        } else if has_document && input.consume_key(Modifiers::CTRL, EguiKey::E) {
+            Some(EditorShortcut::Edit)
+        } else {
+            None
+        }
+    })
+}
+
+/// PageUp and PageDown always scroll the viewer. Home and End do too, unless a
+/// non-empty search field needs them for the caret. Ctrl+Home and Ctrl+End always do.
+fn read_viewer_keys(ctx: &Context, available: bool, query_empty: bool) -> Option<viewer::Scroll> {
+    if !available || egui::Popup::is_any_open(ctx) {
+        return None;
+    }
+    let focus = ctx.memory(|memory| memory.focused());
+    let in_search = focus == Some(search::input_id());
+    if focus.is_some() && !in_search && ctx.text_edit_focused() {
+        return None;
+    }
+    let edges = query_empty || !in_search;
+    ctx.input_mut(|input| {
+        [
+            (Modifiers::CTRL, EguiKey::Home, viewer::Scroll::Top, true),
+            (Modifiers::CTRL, EguiKey::End, viewer::Scroll::Bottom, true),
+            (
+                Modifiers::NONE,
+                EguiKey::PageUp,
+                viewer::Scroll::PageUp,
+                true,
+            ),
+            (
+                Modifiers::NONE,
+                EguiKey::PageDown,
+                viewer::Scroll::PageDown,
+                true,
+            ),
+            (Modifiers::NONE, EguiKey::Home, viewer::Scroll::Top, edges),
+            (Modifiers::NONE, EguiKey::End, viewer::Scroll::Bottom, edges),
+        ]
+        .into_iter()
+        .filter(|(.., allowed)| *allowed)
+        .find_map(|(modifiers, key, scroll, _)| input.consume_key(modifiers, key).then_some(scroll))
+    })
 }
 
 fn should_show_password_warning(user: Option<&User>, dismissed: bool) -> bool {
@@ -1208,6 +1515,210 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcut_leaves_focus_with_an_open_popup() {
+        let context = Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: EguiKey::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx();
+                egui::Popup::open_id(ctx, egui::Id::unique("open-department-menu"));
+                let (focus_search, navigation) = read_search_shortcuts(ctx, true);
+                assert!(!focus_search);
+                assert!(navigation.is_none());
+                assert!(ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, EguiKey::K)));
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn editor_shortcuts_need_staff_and_no_open_modal() {
+        let context = Context::default();
+        let ctrl = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let read = |events, available, staff, has_document| {
+            let mut found = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| found = read_editor_shortcut(ui.ctx(), available, staff, has_document),
+            );
+            output.textures_delta.clear();
+            found
+        };
+
+        assert!(matches!(
+            read(vec![ctrl(EguiKey::N)], true, true, false),
+            Some(EditorShortcut::New)
+        ));
+        assert!(read(vec![ctrl(EguiKey::N)], true, false, false).is_none());
+        assert!(read(vec![ctrl(EguiKey::N)], false, true, false).is_none());
+        assert!(matches!(
+            read(vec![ctrl(EguiKey::E)], true, true, true),
+            Some(EditorShortcut::Edit)
+        ));
+        assert!(read(vec![ctrl(EguiKey::E)], true, true, false).is_none());
+        assert!(read(vec![ctrl(EguiKey::E)], true, false, true).is_none());
+    }
+
+    #[test]
+    fn editor_shortcuts_leave_keys_to_an_open_popup() {
+        for key in [EguiKey::N, EguiKey::E] {
+            let context = Context::default();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::CTRL,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx();
+                    egui::Popup::open_id(ctx, egui::Id::unique("open-department-menu"));
+                    assert!(read_editor_shortcut(ctx, true, true, true).is_none());
+                    assert!(ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key)));
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn editor_shortcuts_leave_mac_caret_keys_to_a_focused_field() {
+        let ctrl = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        };
+        let read = |os, events: Vec<egui::Event>| {
+            let context = Context::default();
+            context.set_os(os);
+            let mut text = String::from("soup");
+            let mut found = None;
+            let mut left = 0;
+            for events in [vec![], events] {
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response =
+                            ui.add(egui::TextEdit::singleline(&mut text).id(search::input_id()));
+                        response.request_focus();
+                        found = read_editor_shortcut(ui.ctx(), true, true, true);
+                        left = ui.input(|input| {
+                            input
+                                .events
+                                .iter()
+                                .filter(|event| matches!(event, egui::Event::Key { .. }))
+                                .count()
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            (found, left)
+        };
+
+        let mac = egui::os::OperatingSystem::Mac;
+        let windows = egui::os::OperatingSystem::Windows;
+        for key in [EguiKey::N, EguiKey::E] {
+            let (found, left) = read(mac, vec![ctrl(key)]);
+            assert!(found.is_none());
+            assert_eq!(left, 1, "the field keeps the key");
+        }
+        assert!(matches!(
+            read(windows, vec![ctrl(EguiKey::N)]).0,
+            Some(EditorShortcut::New)
+        ));
+    }
+
+    #[test]
+    fn page_keys_reach_the_viewer_while_search_has_focus() {
+        let context = Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut text = String::from("soup");
+        let mut frame = |events: Vec<egui::Event>, query_empty: bool| {
+            let mut found = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    found = read_viewer_keys(ui.ctx(), true, query_empty);
+                    let field =
+                        ui.add(egui::TextEdit::singleline(&mut text).id(search::input_id()));
+                    field.request_focus();
+                },
+            );
+            output.textures_delta.clear();
+            found
+        };
+        frame(vec![], false);
+        assert_eq!(
+            frame(vec![key(EguiKey::PageDown, Modifiers::NONE)], false),
+            Some(viewer::Scroll::PageDown)
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::PageUp, Modifiers::NONE)], false),
+            Some(viewer::Scroll::PageUp)
+        );
+        // The caret needs Home and End while the field holds text.
+        assert_eq!(frame(vec![key(EguiKey::End, Modifiers::NONE)], false), None);
+        assert_eq!(
+            frame(vec![key(EguiKey::Home, Modifiers::NONE)], false),
+            None
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::End, Modifiers::CTRL)], false),
+            Some(viewer::Scroll::Bottom)
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::Home, Modifiers::CTRL)], false),
+            Some(viewer::Scroll::Top)
+        );
+        assert_eq!(
+            frame(vec![key(EguiKey::End, Modifiers::NONE)], true),
+            Some(viewer::Scroll::Bottom)
+        );
+        assert_eq!(
+            read_viewer_keys(&context, false, true),
+            None,
+            "a modal blocks the keys"
+        );
+    }
+
+    #[test]
     fn pins_and_motion_survive_restart_with_separate_account_scopes() {
         let mut storage = PreferencesStorage(None);
         let (_, mut preferences) = startup_settings(None, Some(&storage), Lang::En);
@@ -1225,6 +1736,18 @@ mod tests {
         assert_eq!(reopened.pins, preferences.pins);
         assert!(reopened.reduce_motion);
         assert_eq!(reopened.lang, Lang::En);
+    }
+
+    #[test]
+    fn results_width_is_saved_and_older_preferences_still_load() {
+        let mut storage = PreferencesStorage(Some("(lang:Pt)".to_owned()));
+        let (_, mut preferences) = startup_settings(None, Some(&storage), Lang::En);
+        assert_eq!(preferences.lang, Lang::Pt);
+        assert_eq!(preferences.results_width, None);
+        preferences.results_width = Some(412.0);
+        eframe::set_value(&mut storage, PREFERENCES, &preferences);
+        let (_, reopened) = startup_settings(None, Some(&storage), Lang::En);
+        assert_eq!(reopened.results_width, Some(412.0));
     }
 
     #[test]
@@ -1250,5 +1773,63 @@ mod tests {
             storage.get_string(PREFERENCES).as_deref(),
             Some("(lang:Pt,reduce_motion:false)")
         );
+    }
+
+    fn sample_row(title: &str) -> ResultRow {
+        let meta = serde_json::from_value(serde_json::json!({
+            "id": title.to_lowercase(),
+            "title": title,
+            "department": "Operations",
+            "tags": [],
+            "access": "public",
+            "updated": "2026-02-02"
+        }))
+        .unwrap();
+        ResultRow {
+            meta,
+            snippet: None,
+            highlight: None,
+        }
+    }
+
+    #[test]
+    fn info_notices_expire_after_four_seconds_and_errors_stay_until_dismissed() {
+        let start = Instant::now();
+        let info = Notice::at(Key::DocumentSaved, false, start);
+        assert!(info.active(start));
+        assert!(info.active(start + Duration::from_millis(3900)));
+        assert!(!info.active(start + Duration::from_millis(4100)));
+
+        let mut error = Notice::at(Key::ServerError, true, start);
+        assert!(error.expires.is_none());
+        assert!(error.active(start + Duration::from_secs(3600)));
+        error.dismiss(start + Duration::from_secs(10));
+        assert!(error.active(start + Duration::from_secs(9)));
+        assert!(!error.active(start + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_rows_and_a_cold_load_does_not() {
+        let now = Instant::now();
+        let mut archive = Archive {
+            results: Load::Ready(vec![sample_row("Opening"), sample_row("Closing")]),
+            ..Archive::default()
+        };
+        archive.begin_refresh(now);
+        assert!(archive.refreshing());
+        assert!(matches!(&archive.results, Load::Ready(rows) if rows.len() == 2));
+
+        archive.begin_refresh(now + Duration::from_secs(1));
+        assert_eq!(archive.results_since, Some(now));
+
+        let mut cold = Archive::default();
+        cold.begin_refresh(now);
+        assert!(matches!(cold.results, Load::Loading));
+        let mut failed = Archive {
+            results: Load::Failed(NetError::Timeout),
+            ..Archive::default()
+        };
+        failed.begin_refresh(now);
+        assert!(matches!(failed.results, Load::Loading));
     }
 }

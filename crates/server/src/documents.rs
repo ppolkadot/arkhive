@@ -127,9 +127,8 @@ impl DocumentStore {
             require_current_staff(&users, &actor)?;
             atomic::commit(temp, &path, replace).map_err(|error| file_error(&path, error))?;
             store.publish(index);
-            if !replace {
-                tracing::info!(target: "audit", actor = %actor.username, doc = %document.meta.id, action = "create");
-            }
+            let action = if replace { "update" } else { "create" };
+            tracing::info!(target: "audit", actor = %actor.username, doc = %document_log_ref(&document.meta.id), action);
             Ok(document)
         })
         .await
@@ -216,7 +215,7 @@ async fn upload_file(
             let file = attachments::store(&store.dir, &id, &name, &bytes, || {
                 require_current_staff(&state.users, &actor)
             })?;
-            tracing::info!(target: "audit", actor = %actor.username, doc = %id, action = "upload");
+            tracing::info!(target: "audit", actor = %actor.username, doc = %document_log_ref(&id), action = "upload");
             Ok(file)
         })
         .await?;
@@ -230,19 +229,16 @@ async fn download_file(
 ) -> Result<impl IntoResponse, AppError> {
     state.documents.require_attachment_parent(actor.role, &id)?;
     let actor_id = actor.username;
-    let checked = name.clone();
-    let (path, len) = tokio::task::spawn_blocking(move || {
-        let found = attachments::download(&state.documents.dir, &id, &checked)?;
-        tracing::info!(target: "access", actor = %actor_id, doc = %id, action = "download");
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .map_err(|_| AppError::NotFound)?;
+    let (file, len) = tokio::task::spawn_blocking(move || {
+        let found = attachments::download(&state.documents.dir, &id, &name)?;
+        tracing::info!(target: "access", actor = %actor_id, doc = %document_log_ref(&id), action = "download");
         Ok::<_, AppError>(found)
     })
     .await
     .map_err(|error| AppError::internal(format!("attachment task failed: {error}")))??;
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
-        .map_err(|_| AppError::NotFound)?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|error| AppError::internal(format!("cannot open attachment: {error}")))?;
+    let file = tokio::fs::File::from_std(file);
     let body = Body::from_stream(ReaderStream::new(file.take(len)));
     let headers = [
         (header::CONTENT_DISPOSITION, disposition),
@@ -266,7 +262,7 @@ async fn delete_file(
             require_current_staff(&state.users, &actor)?;
             store.require_attachment_parent(Role::Staff, &id)?;
             attachments::delete(&store.dir, &id, &name)?;
-            tracing::info!(target: "audit", actor = %actor.username, doc = %id, action = "delete");
+            tracing::info!(target: "audit", actor = %actor.username, doc = %document_log_ref(&id), action = "delete");
             Ok(())
         })
         .await?;
@@ -329,6 +325,10 @@ fn validate(mut draft: DocumentDraft) -> Result<DocumentDraft, AppError> {
         text(tag, MAX_TAG_LEN, "tag")?;
     }
     Ok(draft)
+}
+
+pub(crate) fn document_log_ref(id: &str) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, id.as_bytes()))
 }
 
 fn slug(title: &str) -> String {
